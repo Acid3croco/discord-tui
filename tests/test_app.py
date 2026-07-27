@@ -565,6 +565,21 @@ async def test_our_own_shutdown_is_not_reported_as_a_failure():
     assert seen == []
 
 
+async def test_message_header_and_body_live_in_separate_widgets():
+    """Textual's double-click selects the whole widget it lands on, so the
+    sender line must not share a widget with the message text — otherwise
+    grabbing the text always drags the pseudo and timestamp along."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        block = app.screen._msg_widgets[100]
+        header = str(block.query_one(".msg-header", Static).render())
+        body = str(block.query_one(".msg-body", Static).render())
+        assert "Alice" in header
+        assert body.strip() == "hello"
+        assert "Alice" not in body
+
+
 # -- Composer editing ----------------------------------------------------------
 
 

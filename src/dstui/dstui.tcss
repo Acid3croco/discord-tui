@@ -105,9 +105,18 @@
     scrollbar-size-vertical: 1;
 }
 
+/* A message is a header widget plus a body widget: Textual's double-click
+   selects a whole widget, so keeping them apart lets you copy the text
+   without the sender name riding along. */
 .msg {
     margin-top: 1;
     width: 100%;
+    height: auto;
+}
+
+.msg-header, .msg-body {
+    width: 100%;
+    height: auto;
 }
 
 .msg.out {
