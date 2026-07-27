@@ -1,0 +1,147 @@
+#boot {
+    width: 100%;
+    height: 100%;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+/* -- Onboarding ---------------------------------------------------------- */
+
+#onboarding {
+    align: center middle;
+    width: 100%;
+    height: 100%;
+    padding: 1 4;
+}
+
+#ob-title {
+    width: 76;
+    max-width: 100%;
+    text-style: bold;
+    color: $primary;
+    margin-bottom: 1;
+}
+
+#ob-body {
+    width: 76;
+    max-width: 100%;
+    margin-bottom: 1;
+}
+
+#ob-input {
+    width: 76;
+    max-width: 100%;
+}
+
+#ob-status {
+    width: 76;
+    max-width: 100%;
+    margin-top: 1;
+    color: $text-muted;
+}
+
+#ob-status.error {
+    color: $error;
+    text-style: bold;
+}
+
+/* -- Chat screen --------------------------------------------------------- */
+
+#main {
+    height: 1fr;
+}
+
+/* Level 1: Perso + servers. Always visible. */
+#spaces {
+    width: 22;
+    max-width: 25%;
+    border-right: solid $primary 30%;
+    scrollbar-size-vertical: 1;
+}
+
+/* Level 2: DMs/groups, or the selected server's text channels. */
+#channels {
+    width: 26;
+    max-width: 30%;
+    border-right: solid $primary 30%;
+    scrollbar-size-vertical: 1;
+}
+
+#spaces > ListItem, #channels > ListItem {
+    padding: 0 1;
+}
+
+#content {
+    width: 1fr;
+}
+
+#channel-title {
+    height: 1;
+    padding: 0 1;
+    background: $primary 20%;
+}
+
+#messages {
+    height: 1fr;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+.msg {
+    margin-top: 1;
+    width: 100%;
+}
+
+.msg.out {
+    color: $text;
+}
+
+#new-msg-pill {
+    height: 1;
+    width: 100%;
+    text-align: center;
+    text-style: bold;
+    color: $text;
+    background: $primary 30%;
+}
+
+#new-msg-pill.hidden {
+    display: none;
+}
+
+/* One-line gap above the composer; doubles as the typing-indicator line. */
+#activity {
+    height: 1;
+    padding: 0 1;
+}
+
+#composer {
+    dock: bottom;
+}
+
+/* -- Ctrl+K palette ------------------------------------------------------ */
+
+ChannelSearchScreen {
+    align: center top;
+}
+
+#search-box {
+    width: 70;
+    max-width: 90%;
+    height: auto;
+    max-height: 80%;
+    margin-top: 3;
+    padding: 1;
+    background: $surface;
+    border: round $primary;
+}
+
+#search-results {
+    height: auto;
+    max-height: 20;
+    margin-top: 1;
+}
+
+#search-results > ListItem {
+    padding: 0 1;
+}

@@ -1,0 +1,111 @@
+# dstui
+
+Discord in your terminal — keyboard only.
+
+A two-level sidebar (your personal space, then your servers), a message pane,
+and a composer. DMs, group DMs and server text channels, read and write.
+
+Built with [Textual](https://textual.textualize.io/) and
+[discord.py-self](https://github.com/dolfies/discord.py-self), the sibling of
+`discord.py` that speaks to Discord as a *user account* rather than a bot —
+bots cannot see your DMs or the servers you are in.
+
+```
+┌─────────┬──────────────┬──────────────────────────────┐
+│ ★ Perso │ #general     │ Alice  14:02                 │
+│ ▸ Devs  │ #announce    │ hey, did you see the PR?     │
+│ ▸ Zoo   │ #random      │                              │
+│         │              │ You  14:03                   │
+│         │              │ on it                        │
+│         │              ├──────────────────────────────┤
+│         │              │ Type a message…              │
+└─────────┴──────────────┴──────────────────────────────┘
+```
+
+## ⚠️ Read this before installing
+
+Discord has no official API for user accounts. dstui logs in with your
+personal account token, like every other terminal Discord client
+(discordo, endcord, the late cordless).
+
+- **Using a third-party client violates Discord's Terms of Service.**
+- **Discord can disable your account for it.** It has happened to users of
+  other terminal clients — cordless's own author was banned.
+- dstui keeps its traffic deliberately quiet (no member scraping, no polling,
+  no automation, history only when you open a channel). That lowers the
+  exposure. It does not remove it.
+- **Never use dstui on an account you cannot afford to lose.**
+
+The first screen makes you type `yes` before it will even ask for a token.
+
+## Install
+
+Requires Python 3.11+.
+
+```bash
+uv tool install /path/to/discord-tui
+# or with pipx:
+pipx install /path/to/discord-tui
+```
+
+Then run:
+
+```bash
+dstui
+```
+
+## First run
+
+1. Read the risk screen, type `yes`.
+2. Paste your user token. To find it in the official desktop or web client:
+   press `Ctrl+Shift+I` → **Network** tab → send a message (or reload) → click
+   any request to `discord.com/api` → **Request Headers** → copy the value of
+   the `authorization` header.
+3. That's it — no captcha, no email/password flow.
+
+The token is stored at `~/.local/share/dstui/token`, owner-readable only
+(`0600`). It grants full access to your account with no password or 2FA
+prompt: never share it, never commit it. `dstui --logout` deletes it.
+
+## Keys
+
+| Key | Where | Action |
+| --- | --- | --- |
+| `↑`/`↓` or `j`/`k` | either sidebar level | move |
+| `Enter` or `→`/`l` | level 1 (Perso / servers) | jump to that space's channels |
+| `Enter` or `→`/`l` | level 2 (channels) | open the conversation |
+| `←`/`h` | level 2 | back to level 1 |
+| `Enter` | composer | send |
+| `Esc` | anywhere | walk outward: composer → channels → servers |
+| `←` | empty composer | back to the channel list |
+| `PgUp`/`PgDn` | in a conversation | scroll (focus stays in the composer) |
+| `Home`/`End` | empty composer | top (loads older) / bottom |
+| `Ctrl+K` | anywhere | palette: jump to any DM, group or channel |
+| `Ctrl+R` | anywhere | refresh the sidebar and the open conversation |
+| `Ctrl+Q` | anywhere | quit |
+
+Moving the cursor through level 1 repaints level 2 as you go, so you can
+browse every server without opening anything — no network, no read receipts.
+
+`Ctrl+K` matches across both levels: typing `devs gen` finds `Devs › #general`,
+`hel` finds `Héloïse`.
+
+## What works
+
+- Direct messages, group DMs, and server text channels — read and write
+- Live messages, edits and deletions
+- Unread markers and mention badges on both sidebar levels
+- Typing indicators
+- Scroll-up history backfill
+- Read-only channels: the composer disables itself instead of failing on send
+
+## Not there yet
+
+- Attachments show as `[N attachment(s)]` — no upload, no inline media
+- No threads, no forum channels, no voice
+- No reactions, no replies, no message editing or deletion
+- Edits to messages that fell out of the client cache are missed
+
+## License
+
+MIT
