@@ -1,0 +1,405 @@
+"""Smoke tests: onboarding gate, two-level sidebar, chat behavior, palette.
+
+Everything runs offline: onboarding through the real DsTuiApp with isolated
+XDG dirs, chat behavior against a FakeService stub. ChatScreen calls service
+methods unconditionally, so FakeService must grow whenever the service does.
+"""
+
+from __future__ import annotations
+
+import pytest
+from textual.app import App
+from textual.widgets import Input, Static
+
+from dstui.app import DsTuiApp
+from dstui.models import DM, GROUP, TEXT, ChannelItem, GuildItem, MessageItem
+from dstui.paths import load_token, save_token, token_file
+from dstui.screens.chat import ChannelList, ChatScreen, SpaceList
+from dstui.screens.onboarding import OnboardingScreen
+from dstui.screens.search import ChannelSearchScreen, match_score
+
+
+@pytest.fixture(autouse=True)
+def isolated_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
+# -- Onboarding ---------------------------------------------------------------
+
+
+async def test_fresh_start_shows_the_consent_gate():
+    app = DsTuiApp()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, OnboardingScreen)
+        body = str(app.screen.query_one("#ob-body", Static).render())
+        assert "Terms of Service" in body
+
+
+async def test_consent_requires_yes():
+    app = DsTuiApp()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("enter")  # empty answer
+        await pilot.pause()
+        assert app.screen._step == "consent"
+        for ch in "nope":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen._step == "consent"
+
+
+async def test_consent_yes_advances_to_masked_token_step():
+    app = DsTuiApp()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for ch in "yes":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen._step == "token"
+        assert app.screen.query_one("#ob-input", Input).password is True
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen._step == "consent"
+
+
+def test_token_is_stored_private_and_roundtrips():
+    save_token("abc.def.ghi")
+    assert load_token() == "abc.def.ghi"
+    assert token_file().stat().st_mode & 0o777 == 0o600
+
+
+# -- Chat screen harness ------------------------------------------------------
+
+
+DMS = [
+    ChannelItem(id=11, kind=DM, name="Alice", last_message="hi", last_message_id=100),
+    ChannelItem(id=12, kind=GROUP, name="Weekend crew", last_message_id=90),
+]
+GUILD_CHANNELS = {
+    1000: [
+        ChannelItem(id=21, kind=TEXT, name="general", guild_id=1000, guild_name="Devs"),
+        ChannelItem(
+            id=22,
+            kind=TEXT,
+            name="announcements",
+            guild_id=1000,
+            guild_name="Devs",
+            can_send=False,
+        ),
+    ],
+    2000: [
+        ChannelItem(id=31, kind=TEXT, name="lounge", guild_id=2000, guild_name="Zoo"),
+    ],
+}
+
+
+class FakeService:
+    """Stands in for DiscordService so ChatScreen is testable offline."""
+
+    def __init__(self):
+        self.on_message = None
+        self.on_edit = None
+        self.on_delete = None
+        self.on_typing = None
+        self.on_dirs_changed = None
+        self.acked: list[int] = []
+        self.sent: list[tuple[int, str]] = []
+
+    def list_dms(self):
+        return [ChannelItem(**vars(c)) for c in DMS]
+
+    def list_guilds(self):
+        return [GuildItem(id=1000, name="Devs"), GuildItem(id=2000, name="Zoo")]
+
+    def list_guild_channels(self, guild_id):
+        return [ChannelItem(**vars(c)) for c in GUILD_CHANNELS.get(guild_id, [])]
+
+    def all_channels(self):
+        items = self.list_dms()
+        for guild in self.list_guilds():
+            items.extend(self.list_guild_channels(guild.id))
+        return items
+
+    async def fetch_history(self, channel_id, limit=50, before_id=0):
+        if before_id == 0:
+            return [
+                MessageItem(
+                    id=100,
+                    channel_id=channel_id,
+                    sender="Alice",
+                    text="hello",
+                    date=None,
+                )
+            ]
+        if before_id == 100:
+            return [
+                MessageItem(
+                    id=99,
+                    channel_id=channel_id,
+                    sender="Alice",
+                    text="older",
+                    date=None,
+                )
+            ]
+        return []
+
+    async def send(self, channel_id, text):
+        self.sent.append((channel_id, text))
+        return MessageItem(
+            id=200, channel_id=channel_id, sender="You", text=text, date=None, out=True
+        )
+
+    async def mark_read(self, channel_id):
+        self.acked.append(channel_id)
+
+
+def _chat_host():
+    class Host(App):
+        CSS_PATH = "../src/dstui/dstui.tcss"
+
+        def __init__(self):
+            super().__init__()
+            self.service = FakeService()
+
+        def on_mount(self):
+            self.push_screen(ChatScreen())
+
+    return Host()
+
+
+async def _open_first_dm(pilot):
+    await pilot.pause()
+    await pilot.press("enter")  # spaces: Perso -> focus channels
+    await pilot.pause()
+    await pilot.press("enter")  # channels: open the highlighted DM
+    await pilot.pause()
+
+
+# -- Two-level sidebar --------------------------------------------------------
+
+
+async def test_sidebar_shows_perso_first_then_servers():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert [s.name for s in screen.spaces] == ["Perso", "Devs", "Zoo"]
+        # Level 2 starts on the personal space: DMs and group DMs.
+        assert [c.name for c in screen.channels] == ["Alice", "Weekend crew"]
+
+
+async def test_moving_in_level_one_repaints_level_two_without_opening():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j")  # Perso -> Devs
+        await pilot.pause()
+        screen = app.screen
+        assert [c.name for c in screen.channels] == ["general", "announcements"]
+        assert screen.current_channel is None  # browsing opens nothing
+        await pilot.press("j")  # -> Zoo
+        await pilot.pause()
+        assert [c.name for c in screen.channels] == ["lounge"]
+
+
+async def test_both_levels_stay_visible():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        assert app.screen.query_one("#spaces", SpaceList).display
+        assert app.screen.query_one("#channels", ChannelList).display
+
+
+async def test_enter_on_a_server_focuses_its_channels():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j")  # Devs
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+
+
+async def test_opening_a_guild_channel_loads_history_and_acks():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j")  # Devs
+        await pilot.press("enter")  # focus channels
+        await pilot.pause()
+        await pilot.press("enter")  # open #general
+        await pilot.pause()
+        screen = app.screen
+        assert screen.current_channel.id == 21
+        assert 100 in screen._msg_widgets
+        assert 21 in app.service.acked
+
+
+async def test_read_only_channel_disables_the_composer():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j")  # Devs
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("j")  # #announcements (can_send=False)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen.query_one("#composer", Input).disabled is True
+
+
+# -- Conversation behavior ----------------------------------------------------
+
+
+async def test_left_in_empty_composer_goes_back_to_channels():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        assert app.screen.query_one("#composer", Input).has_focus
+        await pilot.press("left")
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+
+
+async def test_left_with_text_stays_in_the_composer():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        for ch in "hi":
+            await pilot.press(ch)
+        await pilot.press("left")
+        await pilot.pause()
+        assert app.screen.query_one("#composer", Input).has_focus
+
+
+async def test_escape_walks_outward_composer_channels_spaces():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen.query_one("#spaces", SpaceList).has_focus
+
+
+async def test_sending_appends_the_message():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        for ch in "yo":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.service.sent == [(11, "yo")]
+        assert 200 in app.screen._msg_widgets
+
+
+async def test_pgup_at_the_top_backfills_older_messages():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        screen = app.screen
+        assert set(screen._msg_items) == {100}
+        await pilot.press("pageup")  # already at the top: asks for older
+        await pilot.pause()
+        await pilot.pause()
+        assert set(screen._msg_items) == {99, 100}
+        # A second request finds nothing older and marks the channel exhausted.
+        await pilot.press("pageup")
+        await pilot.pause()
+        await pilot.pause()
+        assert 11 in screen._history_exhausted
+
+
+async def test_incoming_message_in_another_channel_marks_it_unread():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        screen = app.screen
+        app.service.on_message(
+            MessageItem(id=300, channel_id=12, sender="Zoe", text="ping", date=None)
+        )
+        await pilot.pause()
+        assert screen._find_channel(12).unread is True
+        assert 300 not in screen._msg_widgets  # not the open conversation
+
+
+async def test_incoming_message_in_the_open_channel_renders_and_acks():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.service.on_message(
+            MessageItem(id=301, channel_id=11, sender="Alice", text="yo", date=None)
+        )
+        await pilot.pause()
+        assert 301 in app.screen._msg_widgets
+        assert app.service.acked.count(11) >= 2
+
+
+async def test_deleted_message_disappears():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.service.on_delete(11, 100)
+        await pilot.pause()
+        assert 100 not in app.screen._msg_widgets
+
+
+async def test_typing_hint_shows_then_clears_on_message():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.service.on_typing(11, "Alice")
+        await pilot.pause()
+        activity = str(app.screen.query_one("#activity", Static).render())
+        assert "Alice is typing" in activity
+        app.service.on_message(
+            MessageItem(id=302, channel_id=11, sender="Alice", text="hey", date=None)
+        )
+        await pilot.pause()
+        assert str(app.screen.query_one("#activity", Static).render()) == ""
+
+
+# -- Ctrl+K palette -----------------------------------------------------------
+
+
+def test_match_score_matches_name_and_path():
+    general = GUILD_CHANNELS[1000][0]
+    alice = DMS[0]
+    assert match_score("gen", general) == 0
+    assert match_score("devs gen", general) == 2  # space + channel
+    assert match_score("zzz", general) is None
+    assert match_score("alic", alice) == 0
+
+
+async def test_ctrl_k_opens_from_the_composer():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        assert isinstance(app.screen, ChannelSearchScreen)
+
+
+async def test_ctrl_k_jumps_across_levels_to_a_guild_channel():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        for ch in "lounge":
+            await pilot.press(ch)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ChatScreen)
+        assert screen.current_space_id == 2000  # level 1 followed
+        assert screen.current_channel.id == 31  # level 2 opened

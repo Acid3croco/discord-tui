@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with
+code in this repository.
+
+## Commands
+
+```bash
+uv sync                                  # install deps (Python 3.13 pinned in .python-version)
+uv run pytest -q                         # run all tests (fully offline)
+uv run pytest tests/test_app.py::test_ctrl_k_jumps_across_levels_to_a_guild_channel
+uv run ruff check src tests              # lint
+uv run ruff format src tests             # format
+uv run dstui --debug                     # run the app; logs to ~/.local/state/dstui/dstui.log
+uv run dstui --logout                    # forget the stored token
+uv tool install --force --reinstall --python 3.13 .   # install/update the real `dstui` command
+```
+
+**uv caches built wheels by version**, so bump `version` in `pyproject.toml`
+before `uv tool install --force` or you silently reinstall the previous build.
+
+## Architecture
+
+Three layers, one asyncio loop — the same shape as its sibling project
+`~/projects/telegram-tui` (tgtui):
+
+- **`service.py` (DiscordService)** — owns the discord.py-self client. The ONLY
+  file that touches library objects. Translates everything into the plain
+  dataclasses in `models.py` (`ChannelItem`, `GuildItem`, `MessageItem`) and
+  exposes callbacks (`on_message`, `on_edit`, `on_delete`, `on_typing`,
+  `on_dirs_changed`) that the UI assigns.
+- **`screens/`** — Textual UI. `onboarding.py` is a two-step gate (ToS-risk
+  consent, then the token). `chat.py` is the main screen: two always-visible
+  sidebar levels plus the client-side cache of what's on screen. `search.py`
+  is the Ctrl+K palette, matching across both levels.
+- **`app.py`** — entrypoint, wiring, logging, guaranteed `service.disconnect()`
+  in a `finally`.
+
+Event flow: library event (in service) → plain-model callback →
+`screen.post_message(...)` → `on_chat_screen_*` handler.
+
+Sidebar shape: level 1 is `Perso` (pseudo-guild id `0`, always first) followed
+by the servers; level 2 is that space's DMs/groups or its text channels. Moving
+the cursor in level 1 repaints level 2 without opening anything.
+
+## Invariants (don't regress these)
+
+- **No network in the sidebar path.** `list_dms`, `list_guilds`,
+  `list_guild_channels` and `all_channels` read the gateway cache only. Never
+  add a `fetch_*` REST call there — that's what makes browsing servers free.
+- **`chunk_guilds_at_startup=False`, always.** The library default chunks every
+  guild's member list at login: the single most bot-like thing a user client
+  can do, and a direct route to an account flag.
+- **REST calls only on explicit user action** — opening a channel (one 50-message
+  page), scrolling to the top (one more page), sending, and ACKing the channel
+  being read. No polling, no prefetch, no bulk "mark all read".
+- **`DsTuiApp.on_mount` resets the loop's task factory to `None`.** Textual
+  installs asyncio's eager task factory on real terminals; eager tasks run
+  inline at `create_task`, an ordering assumption aiohttp's connector and the
+  gateway keep-alive don't make. Headless `run_test()` does NOT reproduce this
+  — test manually via tmux.
+- **The token is the account.** XDG data dir, `0600`, atomic write, flock
+  single-instance guard, written only after Discord accepts it, and
+  `discord.http`/`discord.gateway` loggers are pinned at INFO because they log
+  the Authorization header at DEBUG.
+- **All Discord-controlled or exception-derived text renders as plain
+  `rich.text.Text`** (or `markup=False` for `notify()`). Textual parses `[...]`
+  as markup; a message containing `[/x]` crashes the app otherwise.
+- **Selection resolves by `SpaceRow.space_id` / `ChannelRow.channel_id`, never
+  by list index** — index↔list coupling desyncs under concurrent updates.
+- **Live messages arriving during a history fetch are buffered**
+  (`_live_buffer`) and flushed after the batch, else they render above older
+  history.
+
+## Testing
+
+`tests/test_app.py` runs everything offline: onboarding through the real
+`DsTuiApp` with isolated XDG dirs (autouse fixture), chat behavior via a `Host`
+app + `FakeService` stub. Extend `FakeService` when adding service methods —
+`ChatScreen` calls them unconditionally. Keyboard flows use `pilot.press(...)`;
+anything involving the real terminal driver (eager tasks, rendering) needs a
+manual tmux run, not `run_test()`.

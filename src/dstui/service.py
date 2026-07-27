@@ -1,0 +1,396 @@
+"""discord.py-self service layer.
+
+Owns the Discord client and translates between library objects and the plain
+models the UI consumes. This is the ONLY file that touches discord.py-self.
+
+Everything runs on the single shared asyncio loop that Textual owns — the
+gateway runs as a background task on that loop (never `client.run()`), and
+event handlers do nothing but hand a plain model to a callback.
+
+Network budget is an invariant, not a style choice: dstui speaks to Discord
+with a user token, which is already outside the ToS, so the traffic must look
+like a human at a keyboard. Concretely:
+  - no guild member chunking at startup, ever;
+  - sidebar data (DMs, guilds, channels, unread state) is read from the
+    gateway cache only — zero REST calls;
+  - history is fetched once per channel open (50 messages) and only paginated
+    on an explicit scroll to the top;
+  - read ACKs go out only for the channel the user is actually looking at.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import logging
+from collections.abc import Callable
+
+import discord
+
+from .models import DM, GROUP, TEXT, ChannelItem, GuildItem, MessageItem
+from .paths import lock_file
+
+# login() is a plain HTTPS call and wait_until_ready() covers the gateway
+# handshake; neither has a timeout of its own and a wedged one would hang
+# "Connecting…" forever with no feedback.
+LOGIN_TIMEOUT = 30
+READY_TIMEOUT = 60
+RPC_TIMEOUT = 20
+
+HISTORY_PAGE = 50
+
+log = logging.getLogger(__name__)
+
+
+class AlreadyRunningError(Exception):
+    """Another dstui process holds the account lock."""
+
+
+class DiscordService:
+    def __init__(self) -> None:
+        self.client: discord.Client | None = None
+        self._gateway: asyncio.Task | None = None
+        self._lock_fd = None  # open file object holding the flock
+        self.on_message: Callable[[MessageItem], None] | None = None
+        self.on_edit: Callable[[MessageItem], None] | None = None
+        self.on_delete: Callable[[int, int], None] | None = None  # channel, msg
+        # channel_id, sender display name — Discord typing hints last ~10s
+        self.on_typing: Callable[[int, str], None] | None = None
+        # sidebar-shape change (guild joined/left, channel created/deleted)
+        self.on_dirs_changed: Callable[[], None] | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self.client is not None and not self.client.is_closed()
+
+    def _acquire_lock(self) -> None:
+        if self._lock_fd is not None:
+            return
+        # Deliberately not a context manager: the flock must outlive this
+        # function and is released in _release_lock at disconnect.
+        fd = open(lock_file(), "w")  # noqa: SIM115
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fd.close()
+            raise AlreadyRunningError(
+                "another dstui instance is already using this account"
+            ) from None
+        self._lock_fd = fd
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            self._lock_fd.close()
+            self._lock_fd = None
+
+    async def connect(self, token: str) -> None:
+        """Validate the token (login) and bring the gateway up.
+
+        Raises discord.LoginFailure on a bad/revoked token — callers treat
+        that as a state transition, not a crash.
+        """
+        if self.connected:
+            return
+        await self.disconnect()
+        self._acquire_lock()
+        client = discord.Client(
+            # The library's default would CHUNK EVERY GUILD'S MEMBER LIST at
+            # startup — the single most bot-like thing a client can do.
+            chunk_guilds_at_startup=False,
+            max_messages=2000,
+        )
+        self._wire_events(client)
+        log.info("logging in to Discord")
+        try:
+            await asyncio.wait_for(client.login(token), timeout=LOGIN_TIMEOUT)
+        except TimeoutError:
+            await client.close()
+            self._release_lock()
+            raise ConnectionError(
+                f"login timed out after {LOGIN_TIMEOUT}s — check your network and retry"
+            ) from None
+        except discord.LoginFailure:
+            await client.close()
+            self._release_lock()
+            raise
+        log.info("logged in, connecting gateway")
+        self._gateway = asyncio.create_task(client.connect(reconnect=True))
+        try:
+            await asyncio.wait_for(client.wait_until_ready(), timeout=READY_TIMEOUT)
+        except TimeoutError:
+            await self._teardown(client)
+            raise ConnectionError(
+                f"Discord gateway not ready after {READY_TIMEOUT}s — retry"
+            ) from None
+        if self._gateway.done() and (exc := self._gateway.exception()) is not None:
+            await self._teardown(client)
+            raise ConnectionError(f"gateway connection failed: {exc}") from exc
+        self.client = client
+        log.info("ready as %s", client.user and client.user.id)
+
+    async def _teardown(self, client: discord.Client) -> None:
+        if self._gateway is not None:
+            self._gateway.cancel()
+            self._gateway = None
+        try:
+            await client.close()
+        except Exception:
+            log.warning("client close failed", exc_info=True)
+        self._release_lock()
+
+    async def disconnect(self) -> None:
+        if self.client is not None:
+            await self._teardown(self.client)
+            self.client = None
+        else:
+            self._release_lock()
+
+    # -- Sidebar data: gateway cache only, never a REST call ------------------
+
+    def list_dms(self) -> list[ChannelItem]:
+        """All DMs and group DMs, most recently active first."""
+        items: list[ChannelItem] = []
+        for channel in self.client.private_channels:
+            if isinstance(channel, discord.DMChannel):
+                name = _display_name(channel.recipient) or "Unknown"
+                kind = DM
+            elif isinstance(channel, discord.GroupChannel):
+                name = channel.name or ", ".join(
+                    _display_name(r) for r in channel.recipients[:3]
+                )
+                kind = GROUP
+            else:
+                continue
+            item = ChannelItem(id=channel.id, kind=kind, name=name)
+            _apply_read_state(item, channel)
+            _apply_preview(item, channel)
+            items.append(item)
+        items.sort(key=lambda c: c.last_message_id, reverse=True)
+        return items
+
+    def list_guilds(self) -> list[GuildItem]:
+        guilds = []
+        for guild in self.client.guilds:
+            item = GuildItem(id=guild.id, name=guild.name or "Unnamed server")
+            for channel in self._visible_text_channels(guild):
+                unread, mentions = _read_state_of(channel)
+                item.unread = item.unread or unread
+                item.mentions += mentions
+            guilds.append(item)
+        guilds.sort(key=lambda g: g.name.casefold())
+        return guilds
+
+    def list_guild_channels(self, guild_id: int) -> list[ChannelItem]:
+        guild = self.client.get_guild(guild_id)
+        if guild is None:
+            return []
+        items = []
+        for channel in self._visible_text_channels(guild):
+            item = ChannelItem(
+                id=channel.id,
+                kind=TEXT,
+                name=channel.name,
+                guild_id=guild.id,
+                guild_name=guild.name or "",
+                can_send=_can_send(channel),
+                sort_key=(
+                    channel.category.position if channel.category else -1,
+                    channel.position,
+                ),
+            )
+            _apply_read_state(item, channel)
+            items.append(item)
+        items.sort(key=lambda c: c.sort_key)
+        return items
+
+    def all_channels(self) -> list[ChannelItem]:
+        """Every openable channel — the Ctrl+K search space."""
+        items = self.list_dms()
+        for guild in self.list_guilds():
+            items.extend(self.list_guild_channels(guild.id))
+        return items
+
+    def _visible_text_channels(self, guild) -> list:
+        me = guild.me
+        visible = []
+        for channel in guild.text_channels:
+            if me is not None:
+                try:
+                    if not channel.permissions_for(me).view_channel:
+                        continue
+                except Exception:
+                    pass  # permission math failed — err on showing the channel
+            visible.append(channel)
+        return visible
+
+    # -- Messages --------------------------------------------------------------
+
+    async def fetch_history(
+        self, channel_id: int, limit: int = HISTORY_PAGE, before_id: int = 0
+    ) -> list[MessageItem]:
+        """Newest `limit` messages, or — with before_id — the `limit` messages
+        older than that id (for scroll-up backfill)."""
+        channel = self._get_channel(channel_id)
+        if channel is None:
+            return []
+        before = discord.Object(id=before_id) if before_id else None
+        messages = [
+            self._to_item(m) async for m in channel.history(limit=limit, before=before)
+        ]
+        messages.reverse()  # history yields newest first
+        return messages
+
+    async def send(self, channel_id: int, text: str) -> MessageItem:
+        channel = self._get_channel(channel_id)
+        if channel is None:
+            raise RuntimeError("channel not in cache — refresh (r) and retry")
+        message = await asyncio.wait_for(channel.send(text), timeout=RPC_TIMEOUT)
+        return self._to_item(message)
+
+    async def mark_read(self, channel_id: int) -> None:
+        """ACK the channel the user is looking at — never anything else, and
+        never a bulk 'mark all read' (an instant automation tell)."""
+        channel = self._get_channel(channel_id)
+        if channel is None:
+            return
+        try:
+            await channel.ack()
+        except Exception:
+            log.debug("ack failed for %s", channel_id, exc_info=True)
+            # read receipts are cosmetic; never let them break the UI
+
+    def _get_channel(self, channel_id: int):
+        # Cache-only lookup: fetch_channel() is a REST call we never need —
+        # anything the UI can name came out of this same cache.
+        return self.client.get_channel(channel_id)
+
+    # -- Internals ---------------------------------------------------------------
+
+    def _to_item(self, message: discord.Message) -> MessageItem:
+        """Convert a library message to a plain model. Pure cache/data access —
+        this runs in the live event path, so it must never touch the network."""
+        me = self.client.user if self.client else None
+        text = message.content or ""
+        try:
+            # system_content covers joins, pins, calls, boosts, …
+            if not text and message.type is not discord.MessageType.default:
+                text = message.system_content or ""
+        except Exception:
+            pass
+        return MessageItem(
+            id=message.id,
+            channel_id=message.channel.id,
+            sender=_display_name(message.author) or "Unknown",
+            text=text,
+            date=message.created_at,
+            out=me is not None and message.author.id == me.id,
+            edited=message.edited_at is not None,
+            attachments=len(message.attachments) + len(message.stickers),
+        )
+
+    def _wire_events(self, client: discord.Client) -> None:
+        service = self
+
+        @client.event
+        async def on_message(message: discord.Message) -> None:
+            if service.on_message is None:
+                return
+            try:
+                item = service._to_item(message)
+            except Exception:
+                log.warning("dropped incoming message event", exc_info=True)
+                return
+            service.on_message(item)
+
+        @client.event
+        async def on_message_edit(_old, message: discord.Message) -> None:
+            if service.on_edit is None:
+                return
+            try:
+                item = service._to_item(message)
+            except Exception:
+                log.warning("dropped message-edit event", exc_info=True)
+                return
+            service.on_edit(item)
+
+        @client.event
+        async def on_raw_message_delete(payload) -> None:
+            if service.on_delete is not None:
+                service.on_delete(payload.channel_id, payload.message_id)
+
+        @client.event
+        async def on_typing(channel, user, _when) -> None:
+            me = client.user
+            if me is not None and user.id == me.id:
+                return  # yourself typing in another client is not news
+            if service.on_typing is not None:
+                service.on_typing(channel.id, _display_name(user) or "Someone")
+
+        def _dirs_changed(*_args) -> None:
+            if service.on_dirs_changed is not None:
+                service.on_dirs_changed()
+
+        # Discord's directory is far more mutable than Telegram's: servers get
+        # joined and left, channels appear and disappear, DMs open themselves
+        # the first time someone writes to you. Every one of those reshapes the
+        # sidebar, so they all funnel into one cache-only repaint.
+        for event_name in (
+            "on_guild_join",
+            "on_guild_remove",
+            "on_guild_channel_create",
+            "on_guild_channel_delete",
+            "on_guild_channel_update",
+            "on_private_channel_create",
+            "on_private_channel_delete",
+        ):
+
+            async def handler(*args, **_kwargs) -> None:
+                _dirs_changed(*args)
+
+            handler.__name__ = event_name
+            client.event(handler)
+
+
+def _display_name(user) -> str:
+    if user is None:
+        return ""
+    return (
+        getattr(user, "global_name", None)
+        or getattr(user, "display_name", None)
+        or getattr(user, "name", None)
+        or ""
+    )
+
+
+def _read_state_of(channel) -> tuple[bool, int]:
+    """(unread?, mention badge) from the gateway read-state cache."""
+    last = channel.last_message_id or 0
+    try:
+        state = channel.read_state
+        acked = state.last_acked_id or 0
+        badge = state.badge_count or 0
+    except Exception:
+        return False, 0
+    return last > acked, badge
+
+
+def _apply_read_state(item: ChannelItem, channel) -> None:
+    item.unread, item.mentions = _read_state_of(channel)
+    item.last_message_id = channel.last_message_id or 0
+
+
+def _apply_preview(item: ChannelItem, channel) -> None:
+    message = getattr(channel, "last_message", None)  # message cache, no I/O
+    if message is not None:
+        preview = message.content or ("[attachment]" if message.attachments else "")
+        item.last_message = preview.replace("\n", " ")
+
+
+def _can_send(channel) -> bool:
+    me = channel.guild.me if channel.guild else None
+    if me is None:
+        return True
+    try:
+        return channel.permissions_for(me).send_messages
+    except Exception:
+        return True
