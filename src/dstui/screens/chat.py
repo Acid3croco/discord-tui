@@ -109,13 +109,45 @@ class MessageBlock(Vertical):
 
 class MessagePane(VerticalScroll):
     """Message scroller that announces when the user reaches the top
-    (backfill older history) or the bottom (hide the new-message pill)."""
+    (backfill older history) or the bottom (hide the new-message pill).
+
+    Having focus IS message-selection mode: nothing else in the app ever
+    focuses this pane, so ↑/↓ can walk the conversation message by message
+    instead of scrolling it by lines.
+    """
+
+    BINDINGS = [
+        Binding("up", "move(-1)", "Older", show=False),
+        Binding("down", "move(1)", "Newer", show=False),
+        Binding("right", "reply", "Reply"),
+        Binding("escape", "cancel", "Cancel"),
+    ]
 
     class NearTop(Message):
         pass
 
     class AtBottom(Message):
         pass
+
+    class SelectMove(Message):
+        def __init__(self, delta: int) -> None:
+            super().__init__()
+            self.delta = delta
+
+    class SelectReply(Message):
+        pass
+
+    class SelectCancel(Message):
+        pass
+
+    def action_move(self, delta: int) -> None:
+        self.post_message(self.SelectMove(delta))
+
+    def action_reply(self) -> None:
+        self.post_message(self.SelectReply())
+
+    def action_cancel(self) -> None:
+        self.post_message(self.SelectCancel())
 
     @property
     def at_bottom(self) -> bool:
@@ -131,8 +163,9 @@ class MessagePane(VerticalScroll):
 
 class Composer(Input):
     """The message input. When empty, navigation keys act on the conversation
-    instead of the (nonexistent) text: Left returns to the channel list,
-    Home/End jump to the top/bottom of the conversation."""
+    instead of the (nonexistent) text: Left returns to the channel list, Up
+    starts picking a message to reply to, Home/End jump to the top/bottom of
+    the conversation."""
 
     BINDINGS = [
         # Textual binds both of these to delete_right_word — forward deletion,
@@ -149,8 +182,18 @@ class Composer(Input):
         # and back would leave a half-typed message selected, and the next
         # keystroke would silently replace all of it.
         super().__init__(select_on_focus=False, **kwargs)
+        # The message the next send answers. It lives here, not on the screen,
+        # because _on_key has to decide synchronously whether Escape disarms
+        # the reply or walks out to the sidebar.
+        self.reply_to: int | None = None
 
     class FocusChannels(Message):
+        pass
+
+    class SelectMessages(Message):
+        pass
+
+    class CancelReply(Message):
         pass
 
     class ScrollRequest(Message):
@@ -159,11 +202,21 @@ class Composer(Input):
             self.to_end = to_end
 
     async def _on_key(self, event: events.Key) -> None:
-        if not self.value and event.key in ("left", "home", "end"):
+        if event.key == "escape" and self.reply_to is not None:
+            # Swallowing the key here is what beats the screen's escape→sidebar
+            # binding, and it only happens while a reply is armed: cancelling
+            # the thing you just aimed at is the nearer intent.
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.CancelReply())
+            return
+        if not self.value and event.key in ("left", "up", "home", "end"):
             event.stop()
             event.prevent_default()
             if event.key == "left":
                 self.post_message(self.FocusChannels())
+            elif event.key == "up":
+                self.post_message(self.SelectMessages())
             else:
                 self.post_message(self.ScrollRequest(to_end=event.key == "end"))
             return
@@ -227,6 +280,8 @@ class ChatScreen(Screen):
         self._channel_labels: dict[int, Label] = {}
         self._msg_widgets: dict[int, Static] = {}
         self._msg_items: dict[int, object] = {}
+        # Message-selection cursor; None means the pane isn't in that mode.
+        self._selected_id: int | None = None
         self._loading_channel_id: int | None = None
         self._live_buffer: list = []
         # Transient typing hints: channel_id -> (names, timer).
@@ -488,6 +543,9 @@ class ChatScreen(Screen):
 
     async def _load_history(self, channel_id: int) -> None:
         container = self.query_one("#messages", MessagePane)
+        # Both markers point at widgets this reload is about to destroy.
+        self._select_message(None)
+        self._set_reply_target(None)
         await container.remove_children()
         self._msg_widgets.clear()
         self._msg_items.clear()
@@ -664,6 +722,12 @@ class ChatScreen(Screen):
         self._msg_items.pop(event.message_id, None)
         if widget is not None:
             widget.remove()
+        # An armed reply to a message that no longer exists would only fail at
+        # send time, long after the reader could tell why.
+        if self.query_one("#composer", Composer).reply_to == event.message_id:
+            self._set_reply_target(None)
+        if self._selected_id == event.message_id:
+            self._select_message(None)
 
     def on_chat_screen_dirs_changed(self, event: DirsChanged) -> None:
         self.reload_sidebar()
@@ -717,6 +781,67 @@ class ChatScreen(Screen):
             Text(_typing_text(entry[0]), style="italic cyan") if entry else ""
         )
 
+    # -- Selecting a message to reply to ---------------------------------------
+
+    def _select_message(self, message_id: int | None) -> None:
+        """Move the selection cursor, keeping it inside the visible pane."""
+        previous = self._msg_widgets.get(self._selected_id)
+        if previous is not None:
+            previous.remove_class("selected")
+        self._selected_id = message_id
+        widget = self._msg_widgets.get(message_id)
+        if widget is not None:
+            widget.add_class("selected")
+            self.query_one("#messages", MessagePane).scroll_to_widget(
+                widget, animate=False
+            )
+
+    def _set_reply_target(self, message_id: int | None) -> None:
+        """Arm (or clear) the reply, moving the border along with it."""
+        composer = self.query_one("#composer", Composer)
+        previous = self._msg_widgets.get(composer.reply_to)
+        if previous is not None:
+            previous.remove_class("replying")
+        composer.reply_to = message_id
+        widget = self._msg_widgets.get(message_id)
+        if widget is not None:
+            widget.add_class("replying")
+
+    def _leave_selection(self) -> None:
+        self._select_message(None)
+        self.query_one("#composer", Composer).focus()
+
+    def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
+        if not self._msg_items:
+            return
+        self._select_message(max(self._msg_items))
+        self.query_one("#messages", MessagePane).focus()
+
+    def on_message_pane_select_move(self, event: MessagePane.SelectMove) -> None:
+        order = sorted(self._msg_items)
+        if not order:
+            return
+        if self._selected_id not in self._msg_items:
+            # Focus arrived some other way (Tab) — ↑/↓ still mean the same
+            # thing, so start where Up from the composer starts.
+            self._select_message(order[-1])
+            return
+        index = order.index(self._selected_id) + event.delta
+        # Bounded, not wrapping: the ends of a conversation are places you can
+        # bump into, and wrapping past them loses your bearings.
+        self._select_message(order[max(0, min(index, len(order) - 1))])
+
+    def on_message_pane_select_reply(self, event: MessagePane.SelectReply) -> None:
+        if self._selected_id is not None:
+            self._set_reply_target(self._selected_id)
+        self._leave_selection()
+
+    def on_message_pane_select_cancel(self, event: MessagePane.SelectCancel) -> None:
+        self._leave_selection()
+
+    def on_composer_cancel_reply(self, event: Composer.CancelReply) -> None:
+        self._set_reply_target(None)
+
     # -- Composer --------------------------------------------------------------
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -726,15 +851,19 @@ class ChatScreen(Screen):
         if self.current_channel is None:
             self.notify("Open a channel first (Esc, then Enter on a channel).")
             return
+        reply_to = self.query_one("#composer", Composer).reply_to
+        self._set_reply_target(None)
         event.input.value = ""
-        self.run_worker(self._send(self.current_channel.id, text), group="send")
+        self.run_worker(
+            self._send(self.current_channel.id, text, reply_to), group="send"
+        )
 
-    async def _send(self, channel_id: int, text: str) -> None:
+    async def _send(self, channel_id: int, text: str, reply_to: int | None) -> None:
         try:
-            item = await self.app.service.send(channel_id, text)
+            item = await self.app.service.send(channel_id, text, reply_to=reply_to)
         except Exception as exc:
             self.notify(f"Send failed: {exc}", severity="error", markup=False)
-            self._restore_composer(text)
+            self._restore_composer(channel_id, text, reply_to)
             return
         open_id = self.current_channel.id if self.current_channel else None
         if channel_id == open_id:
@@ -746,11 +875,23 @@ class ChatScreen(Screen):
             channel.last_message_id = item.id
             self._refresh_channel_row(channel)
 
-    def _restore_composer(self, text: str) -> None:
+    def _restore_composer(
+        self, channel_id: int, text: str, reply_to: int | None
+    ) -> None:
+        """Hand a failed send back — but only to the conversation it came from.
+
+        The send is a worker, so the reader can have moved on while it was in
+        flight. Dropping the text into whatever composer is open now would be
+        bad enough; dropping a reply aimed at a message in the *other* channel
+        arms a target Discord will reject on the next Enter.
+        """
+        open_id = self.current_channel.id if self.current_channel else None
         composer = self.query_one("#composer", Composer)
-        if not composer.value:  # don't clobber text typed since the failure
-            composer.value = text
-            composer.cursor_position = len(text)
+        if channel_id != open_id or composer.value:
+            return  # moved on, or typed since the failure — clobber neither
+        composer.value = text
+        composer.cursor_position = len(text)
+        self._set_reply_target(reply_to)  # comes back aimed where it was
 
     # -- Actions ---------------------------------------------------------------
 

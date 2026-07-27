@@ -54,6 +54,21 @@ the cursor in level 1 repaints level 2 without opening anything.
 - **REST calls only on explicit user action** — opening a channel (one 50-message
   page), scrolling to the top (one more page), sending, and ACKing the channel
   being read. No polling, no prefetch, no bulk "mark all read".
+- **A reply reference is assembled, never fetched.** `send(reply_to=…)` builds
+  a `discord.MessageReference` out of the ids the UI already holds, so
+  answering a message costs the same single REST call any send costs.
+  `channel.get_partial_message()` would be equally free, but `GroupChannel`
+  doesn't have it and group DMs are a first-class channel kind here.
+- **Focus on the message pane IS message-selection mode.** No flow focuses it
+  except Up from an empty composer, so ↑/↓ can walk the conversation message
+  by message rather than scrolling it; Tab still reaches it, and lands on the
+  newest message rather than on dead keys. The selection cursor and the armed reply are two
+  different marks (`.msg.selected`, `.msg.replying`) because the second
+  outlives the first.
+- **`Composer._on_key` swallows Escape only while a reply is armed.** The
+  screen binds Escape to the sidebar walk, and a widget that stops the key
+  beats every non-priority binding above it — so disarming has to be
+  conditional, or Escape would stop reaching the sidebar entirely.
 - **Sends are never artificially delayed.** dstui is driven by a human at a
   keyboard, so typing fast IS human traffic; an invented delay only hurt the
   user. Sends stay serialised behind `_send_lock` for ordering, and Discord's
