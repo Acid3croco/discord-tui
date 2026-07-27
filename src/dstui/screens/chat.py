@@ -82,6 +82,31 @@ class ChannelList(ListView):
         self.post_message(self.FocusSpaces())
 
 
+class MessageBlock(Vertical):
+    """One message, rendered as two widgets: the `sender  14:02` header and
+    the body.
+
+    They are deliberately separate. Textual's double-click selects the whole
+    widget it lands on (`Widget._on_click`, `chain == 2`), so a single widget
+    holding both would hand you the sender name and the timestamp every time
+    you tried to grab the text. Split, a double-click on the body copies just
+    the message, and one on the header copies just the attribution.
+    """
+
+    def __init__(self, item) -> None:
+        super().__init__(classes="msg out" if item.out else "msg")
+        self._header = Static(_render_header(item), classes="msg-header")
+        self._body = Static(_render_body(item), classes="msg-body")
+
+    def compose(self) -> ComposeResult:
+        yield self._header
+        yield self._body
+
+    def update(self, item) -> None:
+        self._header.update(_render_header(item))
+        self._body.update(_render_body(item))
+
+
 class MessagePane(VerticalScroll):
     """Message scroller that announces when the user reaches the top
     (backfill older history) or the bottom (hide the new-message pill)."""
@@ -514,28 +539,10 @@ class ChatScreen(Screen):
 
     # -- Messages --------------------------------------------------------------
 
-    def _render_message(self, item) -> Text:
-        when = item.date.astimezone().strftime("%H:%M") if item.date else ""
-        style = "bold green" if item.out else "bold cyan"
-        # Message bodies are appended as plain Text: a message containing
-        # [bold] or ANSI escapes must never become terminal formatting.
-        text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
-        if item.edited:
-            text.append("  (edited)", style="dim italic")
-        text.append("\n")
-        _append_body(text, item.text)
-        if item.attachments:
-            if item.text:
-                text.append("\n")
-            text.append(f"[{item.attachments} attachment(s)]", style="dim italic")
-        return text
-
     def _append_message(self, item) -> None:
         if item.id in self._msg_widgets:
             return
-        widget = Static(
-            self._render_message(item), classes="msg out" if item.out else "msg"
-        )
+        widget = MessageBlock(item)
         self._msg_widgets[item.id] = widget
         self._msg_items[item.id] = item
         self.query_one("#messages", MessagePane).mount(widget)
@@ -574,10 +581,7 @@ class ChatScreen(Screen):
             for item in older:
                 if item.id in self._msg_widgets:
                     continue
-                widget = Static(
-                    self._render_message(item),
-                    classes="msg out" if item.out else "msg",
-                )
+                widget = MessageBlock(item)
                 self._msg_widgets[item.id] = widget
                 self._msg_items[item.id] = item
                 widgets.append(widget)
@@ -649,7 +653,7 @@ class ChatScreen(Screen):
         open_id = self.current_channel.id if self.current_channel else None
         if widget is not None and item.channel_id == open_id:
             self._msg_items[item.id] = item
-            widget.update(self._render_message(item))
+            widget.update(item)
         channel = self._find_channel(item.channel_id)
         if channel is not None and item.id == channel.last_message_id:
             channel.last_message = item.text.replace("\n", " ")
@@ -825,6 +829,26 @@ class ChatScreen(Screen):
                 exclusive=True,
                 group="history",
             )
+
+
+def _render_header(item) -> Text:
+    when = item.date.astimezone().strftime("%H:%M") if item.date else ""
+    style = "bold green" if item.out else "bold cyan"
+    # Plain Text: a sender name containing [bold] must never become markup.
+    text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
+    if item.edited:
+        text.append("  (edited)", style="dim italic")
+    return text
+
+
+def _render_body(item) -> Text:
+    text = Text()
+    _append_body(text, item.text)
+    if item.attachments:
+        if item.text:
+            text.append("\n")
+        text.append(f"[{item.attachments} attachment(s)]", style="dim italic")
+    return text
 
 
 def _append_body(text: Text, body: str) -> None:
