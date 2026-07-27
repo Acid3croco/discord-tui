@@ -113,9 +113,8 @@ browse every server without opening anything — no network, no read receipts.
   UI, never just in the log file
 - Unicode emoji render as themselves; custom server emotes become their
   shortcode (`:Blush:`), tinted so they read as emotes
-- Consecutive sends are spaced by a random 1–5s gap. Typing normally you never
-  notice it; a burst gets slowed to a human cadence, because messages leaving
-  back-to-back is the clearest automation signature a user client can produce
+- Messages go out as fast as you type them. Discord's own per-channel limit is
+  the only brake, and the library waits it out transparently
 
 ## Not there yet
 
