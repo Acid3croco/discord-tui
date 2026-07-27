@@ -43,9 +43,11 @@ The first screen makes you type `yes` before it will even ask for a token.
 Requires Python 3.11+.
 
 ```bash
+uv tool install git+https://github.com/Acid3croco/discord-tui
+# or from a local checkout:
 uv tool install /path/to/discord-tui
 # or with pipx:
-pipx install /path/to/discord-tui
+pipx install git+https://github.com/Acid3croco/discord-tui
 ```
 
 Then run:
