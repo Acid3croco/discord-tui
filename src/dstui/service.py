@@ -23,9 +23,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import logging
-import random
 import re
-import time
 from collections.abc import Callable
 
 import discord
@@ -51,12 +49,6 @@ READY_TIMEOUT = 60
 RPC_TIMEOUT = 20
 
 HISTORY_PAGE = 50
-
-# Minimum spacing between two consecutive sends, drawn fresh each time.
-# Messages leaving back-to-back at machine speed — or at a fixed interval —
-# is the clearest automation signature a user client can produce. Someone
-# actually typing never notices this; a burst gets slowed to a human cadence.
-SEND_GAP = (1.0, 5.0)
 
 # `<:Blush:1183405178980925521>` / `<a:party:123>` — Discord's wire form for a
 # custom emote. Deliberately narrow: mentions (`<@123>`, `<#123>`) look similar
@@ -87,8 +79,7 @@ class DiscordService:
         self._gateway: asyncio.Task | None = None
         self._lock_fd = None  # open file object holding the flock
         self._closing = False  # our own shutdown, not a connection failure
-        self._last_send = 0.0  # monotonic clock, 0 until the first send
-        self._send_lock = asyncio.Lock()  # sends serialise, so gaps compose
+        self._send_lock = asyncio.Lock()  # keeps sends in the order they were typed
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
         self.on_delete: Callable[[int, int], None] | None = None  # channel, msg
@@ -309,26 +300,17 @@ class DiscordService:
         return messages
 
     async def send(self, channel_id: int, text: str) -> MessageItem:
+        """Send at the speed the user types. Discord's own per-channel limit is
+        the only brake: the library sleeps through a 429 transparently, so a
+        burst slows itself without dstui inventing a delay of its own."""
         channel = self._get_channel(channel_id)
         if channel is None:
             raise RuntimeError("channel not in cache — refresh (r) and retry")
-        # The lock also keeps two fast Enters from racing past each other and
-        # landing on the wire at the same instant.
+        # Serialised so two fast Enters can't land on the wire together and
+        # arrive out of order.
         async with self._send_lock:
-            await self._space_out_send()
             message = await asyncio.wait_for(channel.send(text), timeout=RPC_TIMEOUT)
-            self._last_send = time.monotonic()
         return self._to_item(message)
-
-    async def _space_out_send(self) -> None:
-        """Hold back a send that would follow the previous one too closely."""
-        if not self._last_send:
-            return  # first send of the session — nothing to space out from
-        gap = random.uniform(*SEND_GAP)
-        waited = time.monotonic() - self._last_send
-        if waited < gap:
-            log.debug("spacing out send by %.2fs", gap - waited)
-            await asyncio.sleep(gap - waited)
 
     async def mark_read(self, channel_id: int) -> None:
         """ACK the channel the user is looking at — never anything else, and

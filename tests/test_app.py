@@ -8,14 +8,12 @@ methods unconditionally, so FakeService must grow whenever the service does.
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 from rich.text import Text
 from textual.app import App
 from textual.widgets import Input, Static
 
-import dstui.service
 from dstui.app import DsTuiApp
 from dstui.models import (
     DM,
@@ -588,31 +586,46 @@ def test_shortcodes_are_tinted_in_the_message_body():
     assert tinted == [":Blush:"]
 
 
-async def test_first_send_is_immediate_and_the_next_one_is_spaced(monkeypatch):
+class _FakeUser:
+    id = 1
+    global_name = "You"
+
+
+class _FakeClient:
+    user = _FakeUser()
+
+
+class _FakeMessage:
+    def __init__(self, text):
+        self.id = 1
+        self.channel = _FakeUser()  # any object carrying an `id`
+        self.author = _FakeUser()
+        self.content = text
+        self.created_at = None
+        self.edited_at = None
+        self.attachments = []
+        self.stickers = []
+
+
+async def test_sends_are_serialised_so_they_keep_their_order():
+    """No artificial pacing — dstui sends as fast as you type — but two fast
+    Enters must not land on the wire together and arrive swapped."""
     service = DiscordService()
-    monkeypatch.setattr(dstui.service.random, "uniform", lambda _a, _b: 0.2)
+    order: list[int] = []
 
-    started = time.monotonic()
-    await service._space_out_send()
-    assert time.monotonic() - started < 0.1, "nothing to space out from yet"
+    class SlowChannel:
+        async def send(self, text):
+            await asyncio.sleep(0.05 if text == "first" else 0)
+            order.append(text)
+            return _FakeMessage(text)
 
-    service._last_send = time.monotonic()
-    started = time.monotonic()
-    await service._space_out_send()
-    assert time.monotonic() - started >= 0.15
-
-
-async def test_a_send_after_a_long_pause_is_not_held_back(monkeypatch):
-    service = DiscordService()
-    monkeypatch.setattr(dstui.service.random, "uniform", lambda _a, _b: 0.2)
-    service._last_send = time.monotonic() - 30  # typed a message half a minute ago
-    started = time.monotonic()
-    await service._space_out_send()
-    assert time.monotonic() - started < 0.1
-
-
-def test_send_gap_stays_in_the_advertised_range():
-    assert dstui.service.SEND_GAP == (1.0, 5.0)
+    service.client = _FakeClient()
+    service._get_channel = lambda _id: SlowChannel()
+    await asyncio.gather(
+        service.send(1, "first"),
+        service.send(1, "second"),
+    )
+    assert order == ["first", "second"]
 
 
 # -- Ctrl+K palette -----------------------------------------------------------
