@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 
+import discord
 import pytest
 from rich.text import Text
 from textual.app import App
@@ -31,6 +32,7 @@ from dstui.screens.chat import (
     ChannelList,
     ChatScreen,
     Composer,
+    MessagePane,
     SpaceList,
     _append_body,
 )
@@ -129,7 +131,7 @@ class FakeService:
         self.on_dirs_changed = None
         self.on_connection = None
         self.acked: list[int] = []
-        self.sent: list[tuple[int, str]] = []
+        self.sent: list[tuple[int, str, int | None]] = []
 
     def list_dms(self):
         return [ChannelItem(**vars(c)) for c in DMS]
@@ -169,8 +171,8 @@ class FakeService:
             ]
         return []
 
-    async def send(self, channel_id, text):
-        self.sent.append((channel_id, text))
+    async def send(self, channel_id, text, reply_to=None):
+        self.sent.append((channel_id, text, reply_to))
         return MessageItem(
             id=200, channel_id=channel_id, sender="You", text=text, date=None, out=True
         )
@@ -411,7 +413,7 @@ async def test_sending_appends_the_message():
             await pilot.press(ch)
         await pilot.press("enter")
         await pilot.pause()
-        assert app.service.sent == [(11, "yo")]
+        assert app.service.sent == [(11, "yo", None)]
         assert 200 in app.screen._msg_widgets
 
 
@@ -620,6 +622,187 @@ async def test_a_half_typed_message_survives_a_trip_to_the_sidebar():
         assert composer.value == "salut!", "focus wiped the half-typed message"
 
 
+# -- Replying to a message -----------------------------------------------------
+
+
+async def _open_dm_with_three_messages(app, pilot):
+    """History yields one message; two live ones make a selection worth
+    walking."""
+    await _open_first_dm(pilot)
+    for message_id, text in ((301, "two"), (302, "three")):
+        app.service.on_message(
+            MessageItem(
+                id=message_id, channel_id=11, sender="Alice", text=text, date=None
+            )
+        )
+    await pilot.pause()
+
+
+async def test_up_in_an_empty_composer_selects_the_newest_message():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        await pilot.press("up")
+        await pilot.pause()
+        screen = app.screen
+        assert screen._selected_id == 302
+        assert screen._msg_widgets[302].has_class("selected")
+        assert screen.query_one("#messages", MessagePane).has_focus
+
+
+async def test_up_with_text_in_the_composer_still_belongs_to_the_input():
+    """Selection mode is what an empty composer does with Up. With text in it,
+    Up is the Input's business and must stay that way."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        for ch in "hi":
+            await pilot.press(ch)
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.screen._selected_id is None
+        assert app.screen.query_one("#composer", Composer).has_focus
+
+
+async def test_up_and_down_walk_the_selection_and_stop_at_the_ends():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        await pilot.press("up")  # into selection mode, on the newest
+        await pilot.pause()
+        for expected in (301, 100, 100):  # the oldest is a wall, not a wrap
+            await pilot.press("up")
+            await pilot.pause()
+            assert screen._selected_id == expected
+        for expected in (301, 302, 302):
+            await pilot.press("down")
+            await pilot.pause()
+            assert screen._selected_id == expected
+        assert screen._msg_widgets[302].has_class("selected")
+        assert not screen._msg_widgets[100].has_class("selected")
+
+
+async def test_the_pane_scrolls_to_keep_the_selection_visible():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        for message_id in range(400, 440):
+            app.service.on_message(
+                MessageItem(
+                    id=message_id,
+                    channel_id=11,
+                    sender="Alice",
+                    text=f"message {message_id}",
+                    date=None,
+                )
+            )
+        await pilot.pause()
+        pane = app.screen.query_one("#messages", MessagePane)
+        assert pane.scroll_y > 0, "the conversation must overflow the pane"
+        at_newest = pane.scroll_y
+        await pilot.press("up")
+        await pilot.pause()
+        for _ in range(20):
+            await pilot.press("up")
+        await pilot.pause()
+        assert pane.scroll_y < at_newest, "the selection walked out of view"
+
+
+async def test_right_arms_the_reply_and_hands_focus_back_to_the_composer():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("up")  # the middle message
+        await pilot.pause()
+        await pilot.press("right")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.has_focus
+        assert composer.reply_to == 301
+        assert screen._msg_widgets[301].has_class("replying")
+        # The selection cursor is gone; only the reply border is left.
+        assert screen._selected_id is None
+        assert not screen._msg_widgets[301].has_class("selected")
+
+
+async def test_enter_sends_against_the_armed_message_then_disarms():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("right")
+        await pilot.pause()
+        for ch in "yo":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.service.sent == [(11, "yo", 301)]
+        assert screen.query_one("#composer", Composer).reply_to is None
+        assert not screen._msg_widgets[301].has_class("replying")
+
+
+async def test_escape_in_selection_mode_arms_nothing():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.has_focus
+        assert composer.reply_to is None
+        assert screen._selected_id is None
+        assert not any(w.has_class("selected") for w in screen._msg_widgets.values())
+
+
+async def test_escape_disarms_the_reply_before_it_walks_out_to_the_sidebar():
+    """The screen binds Escape to the sidebar walk. Disarming wins over it —
+    but only while a reply is armed, so the second Escape behaves as always."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("right")  # arm the newest
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.reply_to == 302
+        await pilot.press("escape")
+        await pilot.pause()
+        assert composer.has_focus, "disarming must not also leave the composer"
+        assert composer.reply_to is None
+        assert not screen._msg_widgets[302].has_class("replying")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert screen.query_one("#channels", ChannelList).has_focus
+
+
+async def test_left_in_an_empty_composer_still_reaches_the_channel_list():
+    """Left, Up, Home and End all share Composer._on_key — arming a reply must
+    not swallow the way back to the sidebar."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("right")
+        await pilot.pause()
+        await pilot.press("left")
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+
+
 # -- Custom emotes and send pacing ---------------------------------------------
 
 
@@ -670,7 +853,9 @@ async def test_sends_are_serialised_so_they_keep_their_order():
     order: list[int] = []
 
     class SlowChannel:
-        async def send(self, text):
+        guild = None
+
+        async def send(self, text, reference=None):
             await asyncio.sleep(0.05 if text == "first" else 0)
             order.append(text)
             return _FakeMessage(text)
@@ -682,6 +867,49 @@ async def test_sends_are_serialised_so_they_keep_their_order():
         service.send(1, "second"),
     )
     assert order == ["first", "second"]
+
+
+async def test_a_reply_reference_is_assembled_never_fetched():
+    """The network budget covers replies too: the reference is built from ids
+    the UI already holds, so answering a message costs the same single REST
+    call any other send costs."""
+    service = DiscordService()
+    seen = []
+
+    class Channel:
+        guild = None
+
+        async def send(self, text, reference=None):
+            seen.append(reference)
+            return _FakeMessage(text)
+
+    service.client = _FakeClient()
+    service._get_channel = lambda _id: Channel()
+    await service.send(11, "answer", reply_to=42)
+    await service.send(11, "plain")
+    referenced, plain = seen
+    assert isinstance(referenced, discord.MessageReference)
+    assert (referenced.message_id, referenced.channel_id) == (42, 11)
+    # A `forward` reference would be a different message entirely.
+    assert referenced.type is discord.MessageReferenceType.reply
+    assert plain is None
+
+
+async def test_a_failed_send_is_not_restored_into_another_conversation():
+    """The send is a worker: by the time it fails the reader may have moved
+    on, and an armed reply handed to the wrong channel points at a message
+    Discord will reject."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_three_messages(app, pilot)
+        screen = app.screen
+        composer = screen.query_one("#composer", Composer)
+        composer.reply_to = 301
+        screen._restore_composer(12, "yo", 301)  # a send from the other DM
+        assert composer.value == ""
+        screen._restore_composer(11, "yo", 301)  # the open one
+        assert composer.value == "yo"
+        assert composer.reply_to == 301
 
 
 # -- Ctrl+K palette -----------------------------------------------------------

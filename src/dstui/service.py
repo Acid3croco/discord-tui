@@ -299,17 +299,36 @@ class DiscordService:
         messages.reverse()  # history yields newest first
         return messages
 
-    async def send(self, channel_id: int, text: str) -> MessageItem:
+    async def send(
+        self, channel_id: int, text: str, reply_to: int | None = None
+    ) -> MessageItem:
         """Send at the speed the user types. Discord's own per-channel limit is
         the only brake: the library sleeps through a 429 transparently, so a
-        burst slows itself without dstui inventing a delay of its own."""
+        burst slows itself without dstui inventing a delay of its own.
+
+        `reply_to` is the id of the message this one answers, if any."""
         channel = self._get_channel(channel_id)
         if channel is None:
             raise RuntimeError("channel not in cache — refresh (r) and retry")
+        reference = None
+        if reply_to is not None:
+            # Assembled from ids the UI already holds, so a reply costs exactly
+            # what a plain send costs. `channel.get_partial_message()` would be
+            # just as free, but group DMs don't have it.
+            guild = getattr(channel, "guild", None)
+            reference = discord.MessageReference(
+                message_id=reply_to,
+                channel_id=channel_id,
+                guild_id=guild.id if guild is not None else None,
+                # The same enum carries `forward`; say which one this is.
+                type=discord.MessageReferenceType.reply,
+            )
         # Serialised so two fast Enters can't land on the wire together and
         # arrive out of order.
         async with self._send_lock:
-            message = await asyncio.wait_for(channel.send(text), timeout=RPC_TIMEOUT)
+            message = await asyncio.wait_for(
+                channel.send(text, reference=reference), timeout=RPC_TIMEOUT
+            )
         return self._to_item(message)
 
     async def mark_read(self, channel_id: int) -> None:

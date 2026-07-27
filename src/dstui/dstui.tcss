@@ -112,6 +112,20 @@
     margin-top: 1;
     width: 100%;
     height: auto;
+    /* The reply gutter is reserved on every message, blank until it is needed,
+       so arming a reply lights a column up instead of shoving the text over. */
+    border-left: blank;
+}
+
+/* Where ↑/↓ are pointing while you pick a message to answer. */
+.msg.selected {
+    background: $primary 20%;
+}
+
+/* The message the next Enter replies to. Focus goes back to the composer the
+   moment it is armed, so this border is the only thing still saying which. */
+.msg.replying {
+    border-left: thick $accent;
 }
 
 .msg-header, .msg-body {

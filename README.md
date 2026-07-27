@@ -91,6 +91,11 @@ it dies mid-session, a banner appears across the top.
 | `Enter` | composer | send |
 | `Esc` | anywhere | walk outward: composer → channels → servers |
 | `←` | empty composer | back to the channel list |
+| `↑` | empty composer | pick a message to reply to |
+| `↑`/`↓` | picking a message | move through the conversation |
+| `→` | picking a message | reply to it, back to the composer |
+| `Esc` | picking a message | back to the composer, nothing armed |
+| `Esc` | composer, reply armed | cancel the reply |
 | `PgUp`/`PgDn` | in a conversation | scroll (focus stays in the composer) |
 | `Home`/`End` | empty composer | top (loads older) / bottom |
 | `Ctrl+K` | anywhere | palette: jump to any DM, group or channel |
@@ -106,6 +111,8 @@ browse every server without opening anything — no network, no read receipts.
 ## What works
 
 - Direct messages, group DMs, and server text channels — read and write
+- Replies: `↑` from an empty composer picks the message, `→` arms it, and the
+  one you are answering keeps a border until you send or press `Esc`
 - Live messages, edits and deletions
 - Unread markers and mention badges on both sidebar levels
 - Typing indicators
@@ -125,7 +132,7 @@ browse every server without opening anything — no network, no read receipts.
   would mean per-emote downloads and terminal graphics protocols that fight
   Textual's renderer
 - No threads, no forum channels, no voice
-- No reactions, no replies, no message editing or deletion
+- No reactions, no message editing or deletion
 - Edits to messages that fell out of the client cache are missed
 
 ## License
