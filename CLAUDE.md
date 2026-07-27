@@ -59,6 +59,12 @@ the cursor in level 1 repaints level 2 without opening anything.
   inline at `create_task`, an ordering assumption aiohttp's connector and the
   gateway keep-alive don't make. Headless `run_test()` does NOT reproduce this
   — test manually via tmux.
+- **The gateway task is watched.** `connect(reconnect=True)` runs as a
+  background task; if it ends while `_closing` is False the service emits
+  `LOST` so the UI can say so. Without that callback the task's exception is
+  never retrieved and a revoked token looks exactly like a quiet channel.
+  Transient drops go out as `DOWN`/`UP`; the screen sits on them for
+  `RECONNECT_GRACE` seconds so a normal resume doesn't flash a banner.
 - **The token is the account.** XDG data dir, `0600`, atomic write, flock
   single-instance guard, written only after Discord accepts it, and
   `discord.http`/`discord.gateway` loggers are pinned at INFO because they log

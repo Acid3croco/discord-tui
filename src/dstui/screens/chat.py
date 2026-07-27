@@ -28,7 +28,7 @@ from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
-from ..models import DM, GROUP, ChannelItem, GuildItem
+from ..models import DM, DOWN, GROUP, LOST, UP, ChannelItem, GuildItem
 
 SIDEBAR_PREVIEW_LEN = 24
 PERSO_ID = 0  # the DM space's pseudo-guild id
@@ -163,6 +163,16 @@ class ChatScreen(Screen):
     class DirsChanged(Message):
         pass
 
+    class Connection(Message):
+        def __init__(self, state: str, reason: str) -> None:
+            super().__init__()
+            self.state = state
+            self.reason = reason
+
+    # A dropped socket usually resumes within a second; only a drop that
+    # outlasts this is worth telling the reader about.
+    RECONNECT_GRACE = 4
+
     def __init__(self) -> None:
         super().__init__()
         self.spaces: list[GuildItem] = []
@@ -179,9 +189,11 @@ class ChatScreen(Screen):
         self._typing: dict[int, tuple[set[str], object]] = {}
         self._backfilling = False
         self._history_exhausted: set[int] = set()
+        self._reconnect_timer = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
+        yield Static("", id="connection-banner", classes="hidden")
         with Horizontal(id="main"):
             yield SpaceList(id="spaces")
             yield ChannelList(id="channels")
@@ -203,7 +215,44 @@ class ChatScreen(Screen):
         service.on_delete = lambda cid, mid: self.post_message(self.Deleted(cid, mid))
         service.on_typing = lambda cid, name: self.post_message(self.Typing(cid, name))
         service.on_dirs_changed = lambda: self.post_message(self.DirsChanged())
+        service.on_connection = lambda state, reason: self.post_message(
+            self.Connection(state, reason)
+        )
         self.reload_sidebar()
+
+    # -- Connection state ------------------------------------------------------
+
+    def on_chat_screen_connection(self, event: Connection) -> None:
+        self._cancel_reconnect_timer()
+        if event.state == UP:
+            self._set_banner(None)
+        elif event.state == DOWN:
+            # Don't flash the banner for a resume that takes a second.
+            self._reconnect_timer = self.set_timer(
+                self.RECONNECT_GRACE,
+                lambda: self._set_banner(
+                    "Reconnecting to Discord — messages may be missing…", "warning"
+                ),
+            )
+        elif event.state == LOST:
+            self._set_banner(
+                "Disconnected from Discord. Restart dstui — if it keeps failing, "
+                f"your token was revoked ({event.reason}).",
+                "error",
+            )
+
+    def _cancel_reconnect_timer(self) -> None:
+        if self._reconnect_timer is not None:
+            self._reconnect_timer.stop()
+            self._reconnect_timer = None
+
+    def _set_banner(self, text: str | None, severity: str = "warning") -> None:
+        banner = self.query_one("#connection-banner", Static)
+        banner.set_class(text is None, "hidden")
+        banner.set_class(severity == "error", "fatal")
+        if text is not None:
+            # Plain Text: the reason comes from an exception message.
+            banner.update(Text(text))
 
     # -- Level 1: spaces -------------------------------------------------------
 

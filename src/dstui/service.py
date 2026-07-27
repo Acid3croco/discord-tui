@@ -27,7 +27,17 @@ from collections.abc import Callable
 
 import discord
 
-from .models import DM, GROUP, TEXT, ChannelItem, GuildItem, MessageItem
+from .models import (
+    DM,
+    DOWN,
+    GROUP,
+    LOST,
+    TEXT,
+    UP,
+    ChannelItem,
+    GuildItem,
+    MessageItem,
+)
 from .paths import lock_file
 
 # login() is a plain HTTPS call and wait_until_ready() covers the gateway
@@ -51,6 +61,7 @@ class DiscordService:
         self.client: discord.Client | None = None
         self._gateway: asyncio.Task | None = None
         self._lock_fd = None  # open file object holding the flock
+        self._closing = False  # our own shutdown, not a connection failure
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
         self.on_delete: Callable[[int, int], None] | None = None  # channel, msg
@@ -58,6 +69,8 @@ class DiscordService:
         self.on_typing: Callable[[int, str], None] | None = None
         # sidebar-shape change (guild joined/left, channel created/deleted)
         self.on_dirs_changed: Callable[[], None] | None = None
+        # connection state (UP/DOWN/LOST) plus a reason for LOST
+        self.on_connection: Callable[[str, str], None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -92,6 +105,7 @@ class DiscordService:
         if self.connected:
             return
         await self.disconnect()
+        self._closing = False
         self._acquire_lock()
         client = discord.Client(
             # The library's default would CHUNK EVERY GUILD'S MEMBER LIST at
@@ -125,10 +139,37 @@ class DiscordService:
         if self._gateway.done() and (exc := self._gateway.exception()) is not None:
             await self._teardown(client)
             raise ConnectionError(f"gateway connection failed: {exc}") from exc
+        # Armed only now: every failure before this point is reported by
+        # raising out of connect(), so the watcher covers the live phase only.
+        self._gateway.add_done_callback(self._gateway_ended)
         self.client = client
         log.info("ready as %s", client.user and client.user.id)
 
+    def _gateway_ended(self, task: asyncio.Task) -> None:
+        """The gateway task finished while we were meant to be online.
+
+        `connect(reconnect=True)` retries internally, so reaching here means
+        the library gave up — a revoked token, a closed session, an endless
+        outage. Retrieving the exception here also stops it from surfacing as
+        an unobserved-task warning at garbage-collection time.
+        """
+        if self._closing or task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        reason = f"{type(exc).__name__}: {exc}" if exc else "the gateway closed"
+        log.warning("gateway ended: %s", reason)
+        self._emit_connection(LOST, reason)
+
+    def _emit_connection(self, state: str, reason: str = "") -> None:
+        if self._closing or self.on_connection is None:
+            return
+        self.on_connection(state, reason)
+
     async def _teardown(self, client: discord.Client) -> None:
+        self._closing = True  # from here on, dropped sockets are our doing
         if self._gateway is not None:
             self._gateway.cancel()
             self._gateway = None
@@ -325,6 +366,21 @@ class DiscordService:
                 return  # yourself typing in another client is not news
             if service.on_typing is not None:
                 service.on_typing(channel.id, _display_name(user) or "Someone")
+
+        # The socket dropping is routine — the library resumes on its own. The
+        # UI is told anyway, because a silent reconnect and a dead client look
+        # identical from the outside: messages simply stop arriving.
+        @client.event
+        async def on_disconnect() -> None:
+            service._emit_connection(DOWN)
+
+        @client.event
+        async def on_resumed() -> None:
+            service._emit_connection(UP)
+
+        @client.event
+        async def on_ready() -> None:
+            service._emit_connection(UP)
 
         def _dirs_changed(*_args) -> None:
             if service.on_dirs_changed is not None:
