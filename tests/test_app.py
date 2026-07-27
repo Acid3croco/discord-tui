@@ -267,6 +267,99 @@ async def test_read_only_channel_disables_the_composer():
         assert app.screen.query_one("#composer", Input).disabled is True
 
 
+# -- Cursor visibility ---------------------------------------------------------
+#
+# Rebuilding a ListView is asynchronous: rows set before the mount lands are
+# validated against the OLD children, so the index silently resolves to None
+# and no row ever gets the highlight class. The list then looks like it has no
+# cursor until the user presses a key. These tests assert the DOM, not just
+# `screen.channels` — the earlier tests passed while the bug was live.
+
+
+async def test_level_one_has_a_visible_cursor_on_arrival():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        highlighted = app.screen.query_one("#spaces", SpaceList).highlighted_child
+        assert highlighted is not None
+        assert highlighted.space_id == 0  # Perso
+        assert highlighted.highlighted is True
+
+
+async def test_picking_a_server_leaves_a_visible_cursor_in_level_two():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("j")  # Devs
+        await pilot.press("enter")  # focus the channel list
+        await pilot.pause()
+        await pilot.pause()
+        highlighted = app.screen.query_one("#channels", ChannelList).highlighted_child
+        assert highlighted is not None, "no cursor until the user presses a key"
+        assert highlighted.channel_id == 21  # #general, the first channel
+        assert highlighted.highlighted is True
+
+
+async def test_browsing_level_one_keeps_level_two_cursor_visible():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        channel_list = app.screen.query_one("#channels", ChannelList)
+        for key, first_channel in (("j", 21), ("j", 31), ("k", 21)):
+            await pilot.press(key)
+            await pilot.pause()
+            await pilot.pause()
+            assert channel_list.highlighted_child is not None
+            assert channel_list.highlighted_child.channel_id == first_channel
+            assert channel_list.highlighted_child.highlighted is True
+
+
+async def test_ctrl_k_leaves_the_cursor_on_the_channel_it_opened():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        for ch in "lounge":
+            await pilot.press(ch)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+        spaces = app.screen.query_one("#spaces", SpaceList)
+        channels = app.screen.query_one("#channels", ChannelList)
+        assert spaces.highlighted_child.space_id == 2000
+        assert spaces.highlighted_child.highlighted is True
+        assert channels.highlighted_child is not None
+        assert channels.highlighted_child.channel_id == 31
+        assert channels.highlighted_child.highlighted is True
+        # Left-arrow out of the composer must land on a visibly selected row.
+        await pilot.press("left")
+        await pilot.pause()
+        assert channels.has_focus
+        assert channels.highlighted_child.channel_id == 31
+        assert channels.highlighted_child.highlighted is True
+
+
+async def test_ctrl_k_within_the_same_space_moves_the_cursor():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)  # Perso › Alice
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        for ch in "weekend":
+            await pilot.press(ch)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+        channels = app.screen.query_one("#channels", ChannelList)
+        assert app.screen.current_channel.id == 12
+        assert channels.highlighted_child.channel_id == 12
+        assert channels.highlighted_child.highlighted is True
+
+
 # -- Conversation behavior ----------------------------------------------------
 
 

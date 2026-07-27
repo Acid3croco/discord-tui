@@ -268,19 +268,28 @@ class ChatScreen(Screen):
             guilds = []
         self.spaces = [GuildItem(id=PERSO_ID, name="Perso")] + guilds
         self._refresh_perso_badge()
+        target = PERSO_ID if self.current_space_id is None else self.current_space_id
+        if not any(s.id == target for s in self.spaces):
+            target = PERSO_ID  # the server we were in is gone
+        self.run_worker(self._repaint_spaces(target), exclusive=True, group="spaces")
+        self._show_space(target)
+        if self.current_channel is None:
+            self.query_one("#spaces", SpaceList).focus()
+
+    async def _repaint_spaces(self, target: int) -> None:
         space_list = self.query_one("#spaces", SpaceList)
-        space_list.clear()
-        self._space_labels.clear()
+        self._space_labels = {}
+        rows = []
         for space in self.spaces:
             label = Label(self._space_label(space))
             self._space_labels[space.id] = label
-            space_list.append(SpaceRow(label, space.id))
-        target = PERSO_ID if self.current_space_id is None else self.current_space_id
-        index = next((i for i, s in enumerate(self.spaces) if s.id == target), 0)
-        space_list.index = index
-        self._show_space(self.spaces[index].id)
-        if self.current_channel is None:
-            space_list.focus()
+            rows.append(SpaceRow(label, space.id))
+        await space_list.clear()
+        if not rows:
+            return
+        await space_list.extend(rows)
+        index = next(i for i, s in enumerate(self.spaces) if s.id == target)
+        _highlight(space_list, index)
 
     def _refresh_perso_badge(self) -> None:
         perso = self.spaces[0]
@@ -328,7 +337,9 @@ class ChatScreen(Screen):
 
     # -- Level 2: channels -----------------------------------------------------
 
-    def _show_space(self, space_id: int) -> None:
+    def _show_space(self, space_id: int, select_id: int | None = None) -> None:
+        """Point level 2 at a space. `self.channels` updates immediately; the
+        rows are rebuilt in a worker because mounting them is asynchronous."""
         self.current_space_id = space_id
         service = self.app.service
         try:
@@ -341,18 +352,31 @@ class ChatScreen(Screen):
                 f"Could not list channels: {exc}", severity="error", markup=False
             )
             self.channels = []
+        self.run_worker(
+            self._repaint_channels(select_id), exclusive=True, group="channels"
+        )
+
+    async def _repaint_channels(self, select_id: int | None = None) -> None:
         channel_list = self.query_one("#channels", ChannelList)
-        channel_list.clear()
-        self._channel_labels.clear()
+        self._channel_labels = {}
+        rows = []
         for channel in self.channels:
             label = Label(self._channel_label(channel))
             self._channel_labels[channel.id] = label
-            channel_list.append(ChannelRow(label, channel.id))
-        if self.channels:
-            open_id = self.current_channel.id if self.current_channel else None
-            channel_list.index = next(
-                (i for i, c in enumerate(self.channels) if c.id == open_id), 0
-            )
+            rows.append(ChannelRow(label, channel.id))
+        await channel_list.clear()
+        if not rows:
+            return
+        # One batched mount rather than N appends: each append is its own DOM
+        # update, and the column visibly flickers through the intermediate
+        # states.
+        await channel_list.extend(rows)
+        if select_id is None and self.current_channel is not None:
+            select_id = self.current_channel.id
+        _highlight(
+            channel_list,
+            next((i for i, c in enumerate(self.channels) if c.id == select_id), 0),
+        )
 
     def _channel_label(self, channel: ChannelItem) -> Text:
         style = "bold" if channel.unread else ""
@@ -732,20 +756,21 @@ class ChatScreen(Screen):
     def _jump_to(self, channel: ChannelItem) -> None:
         """Ctrl+K result: move level 1 to its space, level 2 to it, open it."""
         space_id = channel.guild_id or PERSO_ID
-        space_list = self.query_one("#spaces", SpaceList)
         index = next((i for i, s in enumerate(self.spaces) if s.id == space_id), None)
         if index is not None:
-            space_list.index = index
+            _highlight(self.query_one("#spaces", SpaceList), index)
         if space_id != self.current_space_id:
-            self._show_space(space_id)
+            # The rows don't exist yet — the repaint places the cursor itself.
+            self._show_space(space_id, select_id=channel.id)
+        else:
+            index = next(
+                (i for i, c in enumerate(self.channels) if c.id == channel.id), None
+            )
+            if index is not None:
+                _highlight(self.query_one("#channels", ChannelList), index)
         target = self._find_channel(channel.id)
-        if target is None:
-            return
-        channel_list = self.query_one("#channels", ChannelList)
-        channel_list.index = next(
-            (i for i, c in enumerate(self.channels) if c.id == target.id), 0
-        )
-        self._open_channel(target)
+        if target is not None:
+            self._open_channel(target)
 
     def on_channel_list_focus_spaces(self, event: ChannelList.FocusSpaces) -> None:
         self.query_one("#spaces", SpaceList).focus()
@@ -781,6 +806,20 @@ class ChatScreen(Screen):
                 exclusive=True,
                 group="history",
             )
+
+
+def _highlight(list_view: ListView, index: int) -> None:
+    """Move a list's cursor and make sure the row actually lights up.
+
+    `ListView.index` is a reactive whose watcher applies the highlight class,
+    and assigning the value it already holds is a no-op — so a freshly rebuilt
+    list keeps an invisible cursor until the user presses a key. Bouncing
+    through None guarantees the watcher runs.
+    """
+    if list_view.index == index and list_view.highlighted_child is not None:
+        return
+    list_view.index = None
+    list_view.index = index
 
 
 def _typing_text(names: set[str]) -> str:
