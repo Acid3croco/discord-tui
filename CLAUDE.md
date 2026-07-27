@@ -54,6 +54,10 @@ the cursor in level 1 repaints level 2 without opening anything.
 - **REST calls only on explicit user action** — opening a channel (one 50-message
   page), scrolling to the top (one more page), sending, and ACKing the channel
   being read. No polling, no prefetch, no bulk "mark all read".
+- **Consecutive sends are spaced by a fresh random gap** (`SEND_GAP`, 1–5s),
+  serialised behind `_send_lock`. A fixed interval would be as machine-like as
+  no interval at all, so the draw happens per send. A human typing never
+  reaches the threshold; only bursts are slowed.
 - **`DsTuiApp.on_mount` resets the loop's task factory to `None`.** Textual
   installs asyncio's eager task factory on real terminals; eager tasks run
   inline at `create_task`, an ordering assumption aiohttp's connector and the

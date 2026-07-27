@@ -23,6 +23,9 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import logging
+import random
+import re
+import time
 from collections.abc import Callable
 
 import discord
@@ -49,7 +52,29 @@ RPC_TIMEOUT = 20
 
 HISTORY_PAGE = 50
 
+# Minimum spacing between two consecutive sends, drawn fresh each time.
+# Messages leaving back-to-back at machine speed — or at a fixed interval —
+# is the clearest automation signature a user client can produce. Someone
+# actually typing never notices this; a burst gets slowed to a human cadence.
+SEND_GAP = (1.0, 5.0)
+
+# `<:Blush:1183405178980925521>` / `<a:party:123>` — Discord's wire form for a
+# custom emote. Deliberately narrow: mentions (`<@123>`, `<#123>`) look similar
+# and must survive untouched.
+CUSTOM_EMOTE = re.compile(r"<a?:([A-Za-z0-9_]+):\d+>")
+
 log = logging.getLogger(__name__)
+
+
+def plain_emotes(text: str) -> str:
+    """Turn custom emotes into their shortcode.
+
+    A custom emote is a PNG on Discord's CDN, not a character — there is
+    nothing a terminal can draw. The name is what the sender picked and what
+    every other terminal client shows, so `<:Blush:118…>` becomes `:Blush:`.
+    Standard Unicode emoji are real characters and pass through untouched.
+    """
+    return CUSTOM_EMOTE.sub(r":\1:", text)
 
 
 class AlreadyRunningError(Exception):
@@ -62,6 +87,8 @@ class DiscordService:
         self._gateway: asyncio.Task | None = None
         self._lock_fd = None  # open file object holding the flock
         self._closing = False  # our own shutdown, not a connection failure
+        self._last_send = 0.0  # monotonic clock, 0 until the first send
+        self._send_lock = asyncio.Lock()  # sends serialise, so gaps compose
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
         self.on_delete: Callable[[int, int], None] | None = None  # channel, msg
@@ -285,8 +312,23 @@ class DiscordService:
         channel = self._get_channel(channel_id)
         if channel is None:
             raise RuntimeError("channel not in cache — refresh (r) and retry")
-        message = await asyncio.wait_for(channel.send(text), timeout=RPC_TIMEOUT)
+        # The lock also keeps two fast Enters from racing past each other and
+        # landing on the wire at the same instant.
+        async with self._send_lock:
+            await self._space_out_send()
+            message = await asyncio.wait_for(channel.send(text), timeout=RPC_TIMEOUT)
+            self._last_send = time.monotonic()
         return self._to_item(message)
+
+    async def _space_out_send(self) -> None:
+        """Hold back a send that would follow the previous one too closely."""
+        if not self._last_send:
+            return  # first send of the session — nothing to space out from
+        gap = random.uniform(*SEND_GAP)
+        waited = time.monotonic() - self._last_send
+        if waited < gap:
+            log.debug("spacing out send by %.2fs", gap - waited)
+            await asyncio.sleep(gap - waited)
 
     async def mark_read(self, channel_id: int) -> None:
         """ACK the channel the user is looking at — never anything else, and
@@ -322,7 +364,7 @@ class DiscordService:
             id=message.id,
             channel_id=message.channel.id,
             sender=_display_name(message.author) or "Unknown",
-            text=text,
+            text=plain_emotes(text),
             date=message.created_at,
             out=me is not None and message.author.id == me.id,
             edited=message.edited_at is not None,
@@ -439,7 +481,7 @@ def _apply_preview(item: ChannelItem, channel) -> None:
     message = getattr(channel, "last_message", None)  # message cache, no I/O
     if message is not None:
         preview = message.content or ("[attachment]" if message.attachments else "")
-        item.last_message = preview.replace("\n", " ")
+        item.last_message = plain_emotes(preview).replace("\n", " ")
 
 
 def _can_send(channel) -> bool:
