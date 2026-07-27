@@ -8,11 +8,14 @@ methods unconditionally, so FakeService must grow whenever the service does.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
+from rich.text import Text
 from textual.app import App
 from textual.widgets import Input, Static
 
+import dstui.service
 from dstui.app import DsTuiApp
 from dstui.models import (
     DM,
@@ -26,10 +29,15 @@ from dstui.models import (
     MessageItem,
 )
 from dstui.paths import load_token, save_token, token_file
-from dstui.screens.chat import ChannelList, ChatScreen, SpaceList
+from dstui.screens.chat import (
+    ChannelList,
+    ChatScreen,
+    SpaceList,
+    _append_body,
+)
 from dstui.screens.onboarding import OnboardingScreen
 from dstui.screens.search import ChannelSearchScreen, match_score
-from dstui.service import DiscordService
+from dstui.service import DiscordService, plain_emotes
 
 
 @pytest.fixture(autouse=True)
@@ -556,6 +564,55 @@ async def test_our_own_shutdown_is_not_reported_as_a_failure():
     task.exception()  # mark retrieved
 
     assert seen == []
+
+
+# -- Custom emotes and send pacing ---------------------------------------------
+
+
+def test_custom_emotes_become_shortcodes():
+    assert plain_emotes("hi <:Blush:1183405178980925521>!") == "hi :Blush:!"
+    assert plain_emotes("<a:party:12345> yay") == ":party: yay"
+    assert plain_emotes("nothing to do here") == "nothing to do here"
+    # Unicode emoji are real characters — they must pass through untouched.
+    assert plain_emotes("crab 🦀") == "crab 🦀"
+    # Mentions and channel links share the angle-bracket shape; leave them be.
+    assert plain_emotes("<@225730255539798017> hey") == "<@225730255539798017> hey"
+    assert plain_emotes("see <#123456>") == "see <#123456>"
+
+
+def test_shortcodes_are_tinted_in_the_message_body():
+    body = Text()
+    _append_body(body, "look :Blush: at that")
+    assert body.plain == "look :Blush: at that"
+    tinted = [body.plain[s.start : s.end] for s in body.spans if s.style == "cyan"]
+    assert tinted == [":Blush:"]
+
+
+async def test_first_send_is_immediate_and_the_next_one_is_spaced(monkeypatch):
+    service = DiscordService()
+    monkeypatch.setattr(dstui.service.random, "uniform", lambda _a, _b: 0.2)
+
+    started = time.monotonic()
+    await service._space_out_send()
+    assert time.monotonic() - started < 0.1, "nothing to space out from yet"
+
+    service._last_send = time.monotonic()
+    started = time.monotonic()
+    await service._space_out_send()
+    assert time.monotonic() - started >= 0.15
+
+
+async def test_a_send_after_a_long_pause_is_not_held_back(monkeypatch):
+    service = DiscordService()
+    monkeypatch.setattr(dstui.service.random, "uniform", lambda _a, _b: 0.2)
+    service._last_send = time.monotonic() - 30  # typed a message half a minute ago
+    started = time.monotonic()
+    await service._space_out_send()
+    assert time.monotonic() - started < 0.1
+
+
+def test_send_gap_stays_in_the_advertised_range():
+    assert dstui.service.SEND_GAP == (1.0, 5.0)
 
 
 # -- Ctrl+K palette -----------------------------------------------------------

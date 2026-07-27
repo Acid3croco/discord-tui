@@ -19,6 +19,8 @@ concurrent updates can't open the wrong channel.
 
 from __future__ import annotations
 
+import re
+
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
@@ -32,6 +34,7 @@ from ..models import DM, DOWN, GROUP, LOST, UP, ChannelItem, GuildItem
 
 SIDEBAR_PREVIEW_LEN = 24
 PERSO_ID = 0  # the DM space's pseudo-guild id
+SHORTCODE = re.compile(r":[A-Za-z0-9_]+:")
 
 
 class SpaceRow(ListItem):
@@ -504,7 +507,7 @@ class ChatScreen(Screen):
         if item.edited:
             text.append("  (edited)", style="dim italic")
         text.append("\n")
-        text.append(item.text)
+        _append_body(text, item.text)
         if item.attachments:
             if item.text:
                 text.append("\n")
@@ -806,6 +809,23 @@ class ChatScreen(Screen):
                 exclusive=True,
                 group="history",
             )
+
+
+def _append_body(text: Text, body: str) -> None:
+    """Append a message body, tinting emoji shortcodes.
+
+    The service has already turned custom emotes into `:Blush:` — a CDN image
+    can't be drawn in a terminal. Colouring the shortcode keeps it readable as
+    an emote rather than as literal text. Anything else the sender typed
+    between colons gets the same treatment, which is the right call: it reads
+    as a shortcode either way.
+    """
+    position = 0
+    for match in SHORTCODE.finditer(body):
+        text.append(body[position : match.start()])
+        text.append(match.group(0), style="cyan")
+        position = match.end()
+    text.append(body[position:])
 
 
 def _highlight(list_view: ListView, index: int) -> None:

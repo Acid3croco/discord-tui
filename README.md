@@ -111,10 +111,18 @@ browse every server without opening anything — no network, no read receipts.
 - Read-only channels: the composer disables itself instead of failing on send
 - Connection banner: a lingering reconnect or a dead gateway is visible in the
   UI, never just in the log file
+- Unicode emoji render as themselves; custom server emotes become their
+  shortcode (`:Blush:`), tinted so they read as emotes
+- Consecutive sends are spaced by a random 1–5s gap. Typing normally you never
+  notice it; a burst gets slowed to a human cadence, because messages leaving
+  back-to-back is the clearest automation signature a user client can produce
 
 ## Not there yet
 
 - Attachments show as `[N attachment(s)]` — no upload, no inline media
+- Custom emotes are CDN images, so only their name is shown. Drawing them
+  would mean per-emote downloads and terminal graphics protocols that fight
+  Textual's renderer
 - No threads, no forum channels, no voice
 - No reactions, no replies, no message editing or deletion
 - Edits to messages that fell out of the client cache are missed
