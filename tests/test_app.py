@@ -30,6 +30,7 @@ from dstui.paths import load_token, save_token, token_file
 from dstui.screens.chat import (
     ChannelList,
     ChatScreen,
+    Composer,
     SpaceList,
     _append_body,
 )
@@ -562,6 +563,46 @@ async def test_our_own_shutdown_is_not_reported_as_a_failure():
     task.exception()  # mark retrieved
 
     assert seen == []
+
+
+# -- Composer editing ----------------------------------------------------------
+
+
+async def test_word_delete_keys_delete_the_word_behind_the_cursor():
+    """Textual binds ctrl+backspace and alt+backspace to delete_right_word —
+    forward, the opposite of every other editor. Most terminals never deliver
+    these keys distinctly, but the ones that do must not eat the word ahead."""
+    for key in ("ctrl+backspace", "alt+backspace", "ctrl+w"):
+        app = _chat_host()
+        async with app.run_test() as pilot:
+            await _open_first_dm(pilot)
+            composer = app.screen.query_one("#composer", Composer)
+            composer.value = "alpha beta gamma"
+            composer.cursor_position = len(composer.value)
+            await pilot.press(key)
+            await pilot.pause()
+            assert composer.value == "alpha beta ", f"{key} deleted the wrong side"
+
+
+async def test_a_half_typed_message_survives_a_trip_to_the_sidebar():
+    """Textual selects the whole value on focus, so coming back to a composer
+    holding text would arm the next keystroke to wipe it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        for ch in "salut":
+            await pilot.press(ch)
+        composer = app.screen.query_one("#composer", Composer)
+        assert composer.value == "salut"
+        await pilot.press("escape")  # to the channel list
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+        await pilot.press("enter")  # reopen the same conversation
+        await pilot.pause()
+        assert composer.has_focus
+        await pilot.press("!")
+        await pilot.pause()
+        assert composer.value == "salut!", "focus wiped the half-typed message"
 
 
 # -- Custom emotes and send pacing ---------------------------------------------

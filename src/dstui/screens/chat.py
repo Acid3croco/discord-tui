@@ -109,6 +109,22 @@ class Composer(Input):
     instead of the (nonexistent) text: Left returns to the channel list,
     Home/End jump to the top/bottom of the conversation."""
 
+    BINDINGS = [
+        # Textual binds both of these to delete_right_word — forward deletion,
+        # the opposite of what readline, browsers and macOS all do with them.
+        # Most terminals never deliver these distinctly (Ctrl+Backspace arrives
+        # as a plain backspace, Option+Backspace as ctrl+w), but the ones that
+        # do would otherwise eat the word AHEAD of the cursor.
+        Binding("ctrl+backspace", "delete_left_word", "Delete word", show=False),
+        Binding("alt+backspace", "delete_left_word", "Delete word", show=False),
+    ]
+
+    def __init__(self, **kwargs) -> None:
+        # Textual selects the whole value on focus. Stepping out to the sidebar
+        # and back would leave a half-typed message selected, and the next
+        # keystroke would silently replace all of it.
+        super().__init__(select_on_focus=False, **kwargs)
+
     class FocusChannels(Message):
         pass
 
