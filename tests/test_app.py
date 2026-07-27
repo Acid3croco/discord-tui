@@ -7,16 +7,29 @@ methods unconditionally, so FakeService must grow whenever the service does.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from textual.app import App
 from textual.widgets import Input, Static
 
 from dstui.app import DsTuiApp
-from dstui.models import DM, GROUP, TEXT, ChannelItem, GuildItem, MessageItem
+from dstui.models import (
+    DM,
+    DOWN,
+    GROUP,
+    LOST,
+    TEXT,
+    UP,
+    ChannelItem,
+    GuildItem,
+    MessageItem,
+)
 from dstui.paths import load_token, save_token, token_file
 from dstui.screens.chat import ChannelList, ChatScreen, SpaceList
 from dstui.screens.onboarding import OnboardingScreen
 from dstui.screens.search import ChannelSearchScreen, match_score
+from dstui.service import DiscordService
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +120,7 @@ class FakeService:
         self.on_delete = None
         self.on_typing = None
         self.on_dirs_changed = None
+        self.on_connection = None
         self.acked: list[int] = []
         self.sent: list[tuple[int, str]] = []
 
@@ -365,6 +379,90 @@ async def test_typing_hint_shows_then_clears_on_message():
         )
         await pilot.pause()
         assert str(app.screen.query_one("#activity", Static).render()) == ""
+
+
+# -- Connection state ---------------------------------------------------------
+
+
+async def test_brief_disconnect_does_not_flash_the_banner():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.screen.RECONNECT_GRACE = 0.2
+        app.service.on_connection(DOWN, "")
+        await pilot.pause()
+        banner = app.screen.query_one("#connection-banner", Static)
+        assert banner.has_class("hidden")  # still within the grace period
+        app.service.on_connection(UP, "")
+        await pilot.pause(0.3)
+        assert banner.has_class("hidden")
+
+
+async def test_lingering_disconnect_warns_then_clears_on_resume():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.screen.RECONNECT_GRACE = 0.05
+        app.service.on_connection(DOWN, "")
+        await pilot.pause(0.2)
+        banner = app.screen.query_one("#connection-banner", Static)
+        assert not banner.has_class("hidden")
+        assert "Reconnecting" in str(banner.render())
+        assert not banner.has_class("fatal")
+        app.service.on_connection(UP, "")
+        await pilot.pause()
+        assert banner.has_class("hidden")
+
+
+async def test_lost_gateway_shows_a_fatal_banner_with_the_reason():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        app.service.on_connection(LOST, "ConnectionClosed: 4004")
+        await pilot.pause()
+        banner = app.screen.query_one("#connection-banner", Static)
+        assert not banner.has_class("hidden")
+        assert banner.has_class("fatal")
+        assert "4004" in str(banner.render())
+
+
+async def test_dead_gateway_task_reports_lost_once():
+    """The service watches its own gateway task, so a token revoked while
+    dstui runs surfaces in the UI instead of only in the log file."""
+    service = DiscordService()
+    seen: list[tuple[str, str]] = []
+    service.on_connection = lambda state, reason: seen.append((state, reason))
+
+    async def dying_gateway():
+        raise ConnectionResetError("session invalidated")
+
+    task = asyncio.ensure_future(dying_gateway())
+    task.add_done_callback(service._gateway_ended)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert len(seen) == 1
+    state, reason = seen[0]
+    assert state == LOST
+    assert "session invalidated" in reason
+
+
+async def test_our_own_shutdown_is_not_reported_as_a_failure():
+    service = DiscordService()
+    seen: list[tuple[str, str]] = []
+    service.on_connection = lambda state, reason: seen.append((state, reason))
+    service._closing = True
+
+    async def dying_gateway():
+        raise ConnectionResetError("closed by us")
+
+    task = asyncio.ensure_future(dying_gateway())
+    task.add_done_callback(service._gateway_ended)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.exception()  # mark retrieved
+
+    assert seen == []
 
 
 # -- Ctrl+K palette -----------------------------------------------------------

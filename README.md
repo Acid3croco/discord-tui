@@ -67,6 +67,17 @@ The token is stored at `~/.local/share/dstui/token`, owner-readable only
 (`0600`). It grants full access to your account with no password or 2FA
 prompt: never share it, never commit it. `dstui --logout` deletes it.
 
+**Tokens never refresh.** A Discord user token is a static session
+credential, not an OAuth token — there is nothing to renew. It stays valid
+until something kills it: a password change, enabling or disabling 2FA,
+"log out all devices", or logging out of the session it came from. That last
+one is the trap: the token you copy belongs to *that* browser tab or desktop
+client, so take it from one you won't sign out of.
+
+When a token dies, dstui says so rather than sitting there looking connected:
+at startup it drops the dead token and sends you back to the paste screen; if
+it dies mid-session, a banner appears across the top.
+
 ## Keys
 
 | Key | Where | Action |
@@ -98,6 +109,8 @@ browse every server without opening anything — no network, no read receipts.
 - Typing indicators
 - Scroll-up history backfill
 - Read-only channels: the composer disables itself instead of failing on send
+- Connection banner: a lingering reconnect or a dead gateway is visible in the
+  UI, never just in the log file
 
 ## Not there yet
 

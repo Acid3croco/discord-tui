@@ -51,6 +51,24 @@
     height: 1fr;
 }
 
+/* Connection banner: hidden while the gateway is healthy. */
+#connection-banner {
+    height: auto;
+    width: 100%;
+    padding: 0 1;
+    text-style: bold;
+    color: $text;
+    background: $warning 40%;
+}
+
+#connection-banner.fatal {
+    background: $error 60%;
+}
+
+#connection-banner.hidden {
+    display: none;
+}
+
 /* Level 1: Perso + servers. Always visible. */
 #spaces {
     width: 22;

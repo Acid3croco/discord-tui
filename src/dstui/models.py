@@ -10,6 +10,11 @@ DM = "dm"
 GROUP = "group"
 TEXT = "text"
 
+# Connection states the service pushes to the UI.
+UP = "up"  # gateway live, events flowing
+DOWN = "down"  # socket dropped; the library is retrying on its own
+LOST = "lost"  # gateway ended — nothing is coming back without a restart
+
 
 @dataclass
 class ChannelItem:
