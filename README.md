@@ -93,7 +93,7 @@ it dies mid-session, a banner appears across the top.
 | `Enter` | composer | send |
 | `Esc` | anywhere | walk outward: composer → channels → servers |
 | `←` | empty composer | back to the channel list |
-| `↑` | empty composer | pick a message to answer or rewrite |
+| `↑` | empty composer | pick a message to answer or rewrite — the last one on screen |
 | `↑`/`↓` | picking a message | move through the conversation, quotes included |
 | `→` | picking a message | reply to it, back to the composer |
 | `←` | picking one of yours | edit it: the text lands in the composer |
@@ -103,7 +103,8 @@ it dies mid-session, a banner appears across the top.
 | `Esc` | composer, reply armed | cancel the reply |
 | `Esc` | composer, editing | cancel the edit and clear the composer |
 | `Enter` | composer, editing | replace that message instead of sending |
-| `PgUp`/`PgDn` | in a conversation | scroll (focus stays in the composer) |
+| `PgUp`/`PgDn` | composer | scroll the conversation a page (focus stays in the composer) |
+| `PgUp`/`PgDn` | picking a message | move the cursor a page; the pane follows it |
 | `Home`/`End` | empty composer | top (loads older) / bottom (back to now) |
 | `Ctrl+K` | anywhere | palette: jump to any DM, group or channel |
 | `Ctrl+R` | anywhere | refresh the sidebar and the open conversation |
@@ -120,6 +121,9 @@ browse every server without opening anything — no network, no read receipts.
 - Direct messages, group DMs, and server text channels — read and write
 - Replies: `↑` from an empty composer picks the message, `→` arms it, and the
   one you are answering keeps a border until you send or press `Esc`
+- The cursor and the view stay together: `PgUp`/`PgDn` move the selection a
+  page at a time rather than sliding the pane out from under it, and `↑` picks
+  up wherever you have paged to instead of snapping back to the newest message
 - Editing your own messages: `←` on one of yours loads its text into the
   composer, marks it in a second colour, and the next `Enter` rewrites it
 - Quoted replies: a message that answers another shows who it answers and
