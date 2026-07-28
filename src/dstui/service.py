@@ -433,7 +433,7 @@ class DiscordService:
                 text = message.system_content or ""
         except Exception:
             pass
-        reply_to_id, reply_sender, reply_text = self._answered_by(message)
+        reply_to_id, reply_sender, reply_text, reply_out = self._answered_by(message)
         return MessageItem(
             id=message.id,
             channel_id=message.channel.id,
@@ -446,10 +446,11 @@ class DiscordService:
             reply_to_id=reply_to_id,
             reply_to_sender=reply_sender,
             reply_to_text=reply_text,
+            reply_to_out=reply_out,
         )
 
-    def _answered_by(self, message: discord.Message) -> tuple[int, str, str]:
-        """What a reply answers: (id, author, text) — free, or not at all.
+    def _answered_by(self, message: discord.Message) -> tuple[int, str, str, bool]:
+        """What a reply answers: (id, author, text, ours) — free, or not at all.
 
         Two sources, both local. Discord inlines the answered message in the
         payload of the reply itself (`referenced_message` on the wire), which
@@ -467,27 +468,29 @@ class DiscordService:
         """
         reference = message.reference
         if reference is None or not reference.message_id:
-            return 0, "", ""
+            return 0, "", "", False
         if reference.type is not discord.MessageReferenceType.reply:
             # The same field carries forwards, which quote a snapshot rather
             # than answer anything — a different feature, not this one.
-            return 0, "", ""
+            return 0, "", "", False
         original = reference.resolved
         if isinstance(original, discord.DeletedReferencedMessage):
             # Discord itself says the original is gone. The cache may still be
             # holding a copy, but drawing it would claim something exists.
-            return reference.message_id, "", ""
+            return reference.message_id, "", "", False
         if original is None:
             original = reference.cached_message  # client cache, no I/O
         if original is None:
-            return reference.message_id, "", ""
+            return reference.message_id, "", "", False
         text = original.content or ""
         if not text and original.attachments:
             text = "[attachment]"
+        me = self.client.user if self.client else None
         return (
             reference.message_id,
             _display_name(original.author) or "Unknown",
             plain_emotes(text),
+            me is not None and original.author.id == me.id,
         )
 
     def _wire_events(self, client: discord.Client) -> None:
