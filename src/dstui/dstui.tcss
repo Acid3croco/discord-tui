@@ -112,8 +112,9 @@
     margin-top: 1;
     width: 100%;
     height: auto;
-    /* The reply gutter is reserved on every message, blank until it is needed,
-       so arming a reply lights a column up instead of shoving the text over. */
+    /* The gutter is reserved on every message, blank until it is needed, so
+       arming a reply or an edit lights a column up instead of shoving the
+       text over — and never changes a message's height. */
     border-left: blank;
 }
 
@@ -126,6 +127,13 @@
    moment it is armed, so this border is the only thing still saying which. */
 .msg.replying {
     border-left: thick $accent;
+}
+
+/* The message the next Enter rewrites. Same reserved column, different colour:
+   answering a message and replacing it are very different keystrokes to get
+   wrong. Never both at once. */
+.msg.editing {
+    border-left: thick $warning;
 }
 
 .msg-header, .msg-body {

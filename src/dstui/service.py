@@ -331,6 +331,30 @@ class DiscordService:
             )
         return self._to_item(message)
 
+    async def edit(self, channel_id: int, message_id: int, text: str) -> MessageItem:
+        """Rewrite one of your own messages — one PATCH, nothing fetched first.
+
+        The obvious route, `channel.get_partial_message()`, is missing on
+        `GroupChannel` again. A partial messageable is the one construction
+        every channel kind shares: `PartialMessage` type-checks the channel it
+        is handed and skips that check entirely for one, so DMs, group DMs and
+        guild channels all reach the same PATCH by the same free path.
+
+        Only the account's own messages are editable; Discord rejects the rest.
+        """
+        if self._get_channel(channel_id) is None:
+            raise RuntimeError("channel not in cache — refresh (r) and retry")
+        partial = self.client.get_partial_messageable(channel_id).get_partial_message(
+            message_id
+        )
+        # Same queue as sends: both are outbound writes from one keyboard, and
+        # a rewrite must never overtake the message it rewrites.
+        async with self._send_lock:
+            message = await asyncio.wait_for(
+                partial.edit(content=text), timeout=RPC_TIMEOUT
+            )
+        return self._to_item(message)
+
     async def mark_read(self, channel_id: int) -> None:
         """ACK the channel the user is looking at — never anything else, and
         never a bulk 'mark all read' (an instant automation tell)."""
