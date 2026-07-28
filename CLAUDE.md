@@ -52,8 +52,12 @@ the cursor in level 1 repaints level 2 without opening anything.
   guild's member list at login: the single most bot-like thing a user client
   can do, and a direct route to an account flag.
 - **REST calls only on explicit user action** — opening a channel (one 50-message
-  page), scrolling to the top (one more page), sending, and ACKing the channel
-  being read. No polling, no prefetch, no bulk "mark all read".
+  page), scrolling to either end (one more page, `before_id` up and `after_id`
+  down), following a quote to a message that isn't loaded (one `around` window),
+  sending, and ACKing the channel being read. No polling, no prefetch, no bulk
+  "mark all read". One page per gesture: `_paging` blocks a second request
+  while the first is in flight, and `_history_exhausted` / `_at_live_edge` stop
+  a boundary with nothing left behind it from ever asking again.
 - **A reply reference is assembled, never fetched.** `send(reply_to=…)` builds
   a `discord.MessageReference` out of the ids the UI already holds, so
   answering a message costs the same single REST call any send costs.
@@ -66,6 +70,35 @@ the cursor in level 1 repaints level 2 without opening anything.
   DMs and guild channels share. Don't reach for a cached `Message.edit()`
   either — in this release its `suppress=False` default is always sent, which
   can unsuppress embeds the user never touched.
+- **A quote is assembled, never fetched.** Discord inlines the answered
+  message in the reply's own payload (`Message.reference.resolved` — note that
+  discord.py-self has no `Message.referenced_message` property, unlike upstream
+  discord.py), and `reference.cached_message` reads the client's message cache.
+  `_answered_by` runs in the live event path, so those two are the only sources
+  it may use; a lookup there would be one REST call per arriving reply. What
+  neither could name stays unresolved and says so on screen, and gets filled in
+  later from the messages the screen already holds (`_resolve_quotes`).
+- **`history(around=…)` is one request, structurally.** The library's
+  around-strategy returns no next cursor, so the pagination loop cannot come
+  back for more; the cap is 101. And never pass `oldest_first=True` alongside
+  `before` — the library switches to the *after* strategy from the oldest
+  object in the channel and pages forward from the day it was created.
+- **A jump replaces the pane, it does not splice into it.** Splicing a window
+  into loaded history leaves an unloaded gap and draws the two ranges as if
+  they were adjacent; closing it costs requests nobody asked for. While the
+  pane is a window into the past (`_at_live_edge` False) live messages are NOT
+  appended — they would claim to follow the message above them. The pill says
+  they are down there, and End means "back to now".
+- **The flash is two CSS classes on purpose.** Textual reads `transition` from
+  the styles in force *after* a change, so one class carrying both the colour
+  and the fade would fade in as well. `.msg.flash-in` paints with no transition
+  in scope; `.msg.flash-out` carries only the transition, so removing the
+  colour animates. Keeping both off `.msg` is what stops the selection cursor
+  from smearing as ↑/↓ walk it.
+- **Anything measured right after a mount is measured against nothing.** A
+  freshly mounted widget has no size until the next layout pass, so the
+  scroll-up anchor and the jump's centring both go through
+  `call_after_refresh`, and a page is mounted in one batched `mount(*widgets)`.
 - **Focus on the message pane IS message-selection mode.** No flow focuses it
   except Up from an empty composer, so ↑/↓ can walk the conversation message
   by message rather than scrolling it; Tab still reaches it, and lands on the
@@ -105,6 +138,12 @@ the cursor in level 1 repaints level 2 without opening anything.
   as markup; a message containing `[/x]` crashes the app otherwise.
 - **Selection resolves by `SpaceRow.space_id` / `ChannelRow.channel_id`, never
   by list index** — index↔list coupling desyncs under concurrent updates.
+- **The message cursor walks ROWS, not messages.** A reply is two stops: the
+  quote it carries, then the message itself (`Row(message_id, quote)`). Every
+  key on a quote row acts on the message the quote *shows* — Enter travels to
+  it, → answers it, ← rewrites it when it is yours and loaded. One row, one
+  subject. The mark lands on `.msg-quote` or `.msg-main`, never on the block
+  that holds both, or the two stops would look like one.
 - **Live messages arriving during a history fetch are buffered**
   (`_live_buffer`) and flushed after the batch, else they render above older
   history.

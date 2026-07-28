@@ -29,11 +29,14 @@ from dstui.models import (
     MessageItem,
 )
 from dstui.paths import load_token, save_token, token_file
+from dstui.screens import chat as chat_module
 from dstui.screens.chat import (
+    QUOTE_UNAVAILABLE,
     ChannelList,
     ChatScreen,
     Composer,
     MessagePane,
+    Row,
     SpaceList,
     _append_body,
 )
@@ -134,6 +137,12 @@ class FakeService:
         self.acked: list[int] = []
         self.sent: list[tuple[int, str, int | None]] = []
         self.edited: list[tuple[int, int, str]] = []
+        # A conversation to page through, when a test wants one. None keeps
+        # the two-message default the older tests are written against.
+        self.history: list[MessageItem] | None = None
+        # Every page this service was asked for, so a test can prove that one
+        # scroll gesture cost exactly one request.
+        self.pages: list[tuple] = []
 
     def list_dms(self):
         return [ChannelItem(**vars(c)) for c in DMS]
@@ -150,7 +159,15 @@ class FakeService:
             items.extend(self.list_guild_channels(guild.id))
         return items
 
-    async def fetch_history(self, channel_id, limit=50, before_id=0):
+    async def fetch_history(self, channel_id, limit=50, before_id=0, after_id=0):
+        self.pages.append(("history", before_id, after_id))
+        if self.history is not None:
+            ordered = sorted(self.history, key=lambda m: m.id)
+            if before_id:
+                return [m for m in ordered if m.id < before_id][-limit:]
+            if after_id:
+                return [m for m in ordered if m.id > after_id][:limit]
+            return ordered[-limit:]
         if before_id == 0:
             return [
                 MessageItem(
@@ -172,6 +189,15 @@ class FakeService:
                 )
             ]
         return []
+
+    async def fetch_around(self, channel_id, message_id, limit=51):
+        self.pages.append(("around", message_id))
+        ordered = sorted(self.history or [], key=lambda m: m.id)
+        index = next((i for i, m in enumerate(ordered) if m.id == message_id), None)
+        if index is None:
+            return []
+        half = limit // 2
+        return ordered[max(0, index - half) : index + half + 1]
 
     async def send(self, channel_id, text, reply_to=None):
         self.sent.append((channel_id, text, reply_to))
@@ -207,6 +233,15 @@ def _chat_host():
             self.push_screen(ChatScreen())
 
     return Host()
+
+
+def _selected(screen, message_id: int) -> bool:
+    """Is the selection cursor on that message's own row?
+
+    Not on the block: a reply's block also holds the quote it carries, which
+    is a stop of its own, so the mark lands on one row inside the block.
+    """
+    return screen._msg_widgets[message_id].message_row.has_class("selected")
 
 
 async def _open_first_dm(pilot):
@@ -672,7 +707,7 @@ async def test_up_in_an_empty_composer_selects_the_newest_message():
         await pilot.pause()
         screen = app.screen
         assert screen._selected_id == 302
-        assert screen._msg_widgets[302].has_class("selected")
+        assert _selected(screen, 302)
         assert screen.query_one("#messages", MessagePane).has_focus
 
 
@@ -705,8 +740,8 @@ async def test_up_and_down_walk_the_selection_and_stop_at_the_ends():
             await pilot.press("down")
             await pilot.pause()
             assert screen._selected_id == expected
-        assert screen._msg_widgets[302].has_class("selected")
-        assert not screen._msg_widgets[100].has_class("selected")
+        assert _selected(screen, 302)
+        assert not _selected(screen, 100)
 
 
 async def test_the_pane_scrolls_to_keep_the_selection_visible():
@@ -752,7 +787,7 @@ async def test_right_arms_the_reply_and_hands_focus_back_to_the_composer():
         assert screen._msg_widgets[301].has_class("replying")
         # The selection cursor is gone; only the reply border is left.
         assert screen._selected_id is None
-        assert not screen._msg_widgets[301].has_class("selected")
+        assert not _selected(screen, 301)
 
 
 async def test_enter_sends_against_the_armed_message_then_disarms():
@@ -788,7 +823,7 @@ async def test_escape_in_selection_mode_arms_nothing():
         assert composer.has_focus
         assert composer.reply_to is None
         assert screen._selected_id is None
-        assert not any(w.has_class("selected") for w in screen._msg_widgets.values())
+        assert not any(_selected(screen, mid) for mid in screen._msg_items)
 
 
 async def test_escape_disarms_the_reply_before_it_walks_out_to_the_sidebar():
@@ -851,7 +886,7 @@ async def test_left_on_your_own_message_loads_it_into_the_composer():
         assert screen._msg_widgets[303].has_class("editing")
         # The selection cursor is gone; only the edit mark is left.
         assert screen._selected_id is None
-        assert not screen._msg_widgets[303].has_class("selected")
+        assert not _selected(screen, 303)
 
 
 async def test_left_on_someone_elses_message_does_nothing_at_all():
@@ -1024,7 +1059,7 @@ class _FakeClient:
 
 
 class _FakeMessage:
-    def __init__(self, text):
+    def __init__(self, text, reference=None):
         self.id = 1
         self.channel = _FakeUser()  # any object carrying an `id`
         self.author = _FakeUser()
@@ -1033,6 +1068,8 @@ class _FakeMessage:
         self.edited_at = None
         self.attachments = []
         self.stickers = []
+        # Every library message has one; None means "answers nothing".
+        self.reference = reference
 
 
 async def test_sends_are_serialised_so_they_keep_their_order():
@@ -1137,6 +1174,536 @@ def test_a_group_dm_is_exactly_why_the_edit_goes_through_a_partial_messageable()
     group = SimpleNamespace(type=discord.ChannelType.group, _state=None, id=1)
     with pytest.raises(TypeError):
         discord.PartialMessage(channel=group, id=2)
+
+
+# -- Quoted replies -------------------------------------------------------------
+
+
+QUOTED = [
+    MessageItem(id=100, channel_id=11, sender="Alice", text="hello", date=None),
+    MessageItem(
+        id=101,
+        channel_id=11,
+        sender="Bob",
+        text="answering that",
+        date=None,
+        reply_to_id=100,
+        reply_to_sender="Alice",
+        reply_to_text="hello",
+    ),
+]
+
+# A reply whose original Discord could neither inline nor find in the cache,
+# and which isn't on screen either — the placeholder case.
+ORPHANED = [
+    MessageItem(
+        id=101,
+        channel_id=11,
+        sender="Bob",
+        text="answering something",
+        date=None,
+        reply_to_id=7,
+    ),
+]
+
+
+def _hundred_messages() -> list[MessageItem]:
+    """A conversation deep enough that a jump is a jump.
+
+    Opening a channel loads the newest 50, so the message the last one answers
+    has to sit well below that line: reaching it costs a window of history,
+    which is the path worth testing.
+    """
+    history = [
+        MessageItem(id=i, channel_id=11, sender="Alice", text=f"message {i}", date=None)
+        for i in range(100, 199)
+    ]
+    history.append(
+        MessageItem(
+            id=199,
+            channel_id=11,
+            sender="Bob",
+            text="see above",
+            date=None,
+            reply_to_id=130,
+            reply_to_sender="Alice",
+            reply_to_text="message 130",
+        )
+    )
+    return history
+
+
+async def _open_dm_holding(app, pilot, history):
+    """Open the first DM on a conversation of the test's own choosing."""
+    app.service.history = history
+    await _open_first_dm(pilot)
+    return app.screen
+
+
+def _centred(pane, widget) -> bool:
+    """Is the widget in the middle of the pane, rather than merely visible?"""
+    middle = widget.virtual_region_with_margin.center[1] - pane.scroll_y
+    return abs(middle - pane.scrollable_content_region.height / 2) <= 3
+
+
+def test_a_quote_names_the_author_and_cuts_the_text_short():
+    quote = chat_module._render_quote("Alice", "x" * 400)
+    author, body = quote.plain.split("\n")
+    assert author == "Alice"
+    assert len(body) <= chat_module.QUOTE_PREVIEW_LEN
+    assert body.endswith("…"), "a quote identifies a message, it doesn't repeat it"
+    assert quote.style == "dim italic"
+    # Flattened onto one line: the quote is a label, not a transcript.
+    assert chat_module._render_quote("Alice", "a\nb").plain == "Alice\na b"
+
+
+def test_an_unresolvable_original_renders_a_placeholder_not_nothing():
+    """Dropping the quote would draw a reply that appears to answer nothing."""
+    placeholder = chat_module._render_quote("", "")
+    assert placeholder.plain == QUOTE_UNAVAILABLE
+    assert placeholder.style == "dim italic"
+
+
+async def test_a_reply_renders_the_original_above_itself():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        block = screen._msg_widgets[101]
+        assert block.quote_row is not None
+        quote = str(block.quote_row.render())
+        assert "Alice" in quote, "the quote must name who is being answered"
+        assert "hello" in quote, "…and show what they said"
+        # Drawn above the reply's own header, and inside the same block: the
+        # one-line gap between messages lives on the block, so a quote and its
+        # reply have nothing between them and read as one unit.
+        children = list(block.children)
+        assert children.index(block.quote_row) < children.index(block.message_row)
+        assert block.styles.margin.top == 1
+        assert block.quote_row.styles.margin.top == 0
+
+
+async def test_a_message_that_answers_nothing_carries_no_quote():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        assert screen._msg_widgets[100].quote_row is None
+
+
+async def test_a_reply_whose_original_is_gone_says_so():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, ORPHANED)
+        block = screen._msg_widgets[101]
+        assert block.quote_row is not None
+        assert QUOTE_UNAVAILABLE in str(block.quote_row.render())
+
+
+async def test_a_quote_that_had_nothing_to_show_fills_in_when_the_page_arrives():
+    """Backfill can carry the very message a placeholder above it couldn't
+    name; leaving the placeholder up once the answer is on screen is worse
+    than never having drawn it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        history = [
+            MessageItem(id=7, channel_id=11, sender="Alice", text="way back", date=None)
+        ] + ORPHANED
+        screen = await _open_dm_holding(app, pilot, history)
+        # Only the reply is on screen: the original is a page further back.
+        screen._msg_items.pop(7, None)
+        screen._msg_widgets.pop(7).remove()
+        screen._msg_widgets[101].update_quote(chat_module._render_quote("", ""))
+        await pilot.pause()
+        assert QUOTE_UNAVAILABLE in str(screen._msg_widgets[101].quote_row.render())
+        await pilot.press("pageup")  # backfill brings the original in
+        await pilot.pause()
+        await pilot.pause()
+        quote = str(screen._msg_widgets[101].quote_row.render())
+        assert "Alice" in quote and "way back" in quote
+
+
+# -- The quote as a selection stop ----------------------------------------------
+
+
+async def test_a_quote_is_its_own_stop_and_up_down_walk_through_both():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        await pilot.press("up")  # into selection mode, on the newest message
+        await pilot.pause()
+        assert screen._selected_row == Row(101)
+        assert _selected(screen, 101)
+        await pilot.press("up")  # the quote that message carries
+        await pilot.pause()
+        assert screen._selected_row == Row(101, quote=True)
+        assert screen._msg_widgets[101].quote_row.has_class("selected")
+        assert not _selected(screen, 101), "the quote and its reply light up apart"
+        await pilot.press("up")  # and only then the message before it
+        await pilot.pause()
+        assert screen._selected_row == Row(100)
+        await pilot.press("up")  # the oldest is a wall, not a wrap
+        await pilot.pause()
+        assert screen._selected_row == Row(100)
+        for expected in (Row(101, quote=True), Row(101), Row(101)):
+            await pilot.press("down")
+            await pilot.pause()
+            assert screen._selected_row == expected
+
+
+async def test_right_on_a_quote_answers_the_message_the_quote_shows():
+    """Every key on a quote row acts on the message it stands for — the same
+    one Enter travels to. One row, one subject."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        await pilot.press("up")
+        await pilot.press("up")  # the quote
+        await pilot.pause()
+        await pilot.press("right")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.reply_to == 100, "answered the reply, not the original"
+        assert screen._msg_widgets[100].has_class("replying")
+
+
+async def test_left_on_a_quote_of_your_own_message_rewrites_that_message():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        mine = MessageItem(
+            id=100, channel_id=11, sender="You", text="my typo", date=None, out=True
+        )
+        reply = MessageItem(
+            id=101,
+            channel_id=11,
+            sender="Bob",
+            text="what?",
+            date=None,
+            reply_to_id=100,
+            reply_to_sender="You",
+            reply_to_text="my typo",
+        )
+        screen = await _open_dm_holding(app, pilot, [mine, reply])
+        await pilot.press("up")
+        await pilot.press("up")  # the quote of our own message
+        await pilot.pause()
+        await pilot.press("left")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.editing == 100
+        assert composer.value == "my typo"
+
+
+async def test_a_quote_of_a_message_that_is_not_loaded_arms_nothing_with_left():
+    """← needs the text of the message to put in the composer, and a quote of
+    something off screen has none. Nothing to offer means nothing changes."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, ORPHANED)
+        await pilot.press("up")
+        await pilot.press("up")  # the placeholder quote
+        await pilot.pause()
+        assert screen._selected_row == Row(101, quote=True)
+        await pilot.press("left")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.editing is None
+        assert composer.value == ""
+        assert screen._selected_row == Row(101, quote=True), "the selection moved"
+
+
+# -- Following a quote to the message it came from ------------------------------
+
+
+async def test_enter_on_a_quote_centres_the_original_and_flashes_it(monkeypatch):
+    """The hold is stretched and the fade shortened so the assertions aren't
+    racing a wall clock: what is under test is the two-stage class change, not
+    how many milliseconds each stage lasts."""
+    monkeypatch.setattr(chat_module, "FLASH_HOLD", 30.0)
+    monkeypatch.setattr(chat_module, "FLASH_FADE", 30.0)
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        assert 130 not in screen._msg_widgets, "the original must start out of reach"
+        await pilot.press("up")
+        await pilot.press("up")  # the quote on the newest message
+        await pilot.pause()
+        assert screen._selected_row == Row(199, quote=True)
+        await pilot.press("enter")
+        for _ in range(5):
+            await pilot.pause()
+        # One request, and only because a key was pressed.
+        assert ("around", 130) in app.service.pages
+        block = screen._msg_widgets[130]
+        pane = screen.query_one("#messages", MessagePane)
+        assert _centred(pane, block), "landed on the edge instead of the middle"
+        assert screen._selected_row == Row(130)
+        assert block.has_class("flash-in"), "an instant jump with nothing to see"
+        assert block.styles.background.a > 0
+        # Instant on the way in — a landing that arrives gradually is not a
+        # flash, and the selection cursor shares this rule and must not smear.
+        assert "background" not in block.styles.transitions
+        block._fade_flash()
+        await pilot.pause()
+        assert not block.has_class("flash-in")
+        # …and a fade of roughly a second on the way out.
+        assert block.has_class("flash-out")
+        assert 0.5 <= block.styles.transitions["background"].duration <= 2.0
+
+
+async def test_a_flash_puts_itself_out(monkeypatch):
+    """Both halves are on timers: a highlight nobody cleared would look like
+    the selection cursor, sitting on a message the reader has left behind."""
+    monkeypatch.setattr(chat_module, "FLASH_HOLD", 0.02)
+    monkeypatch.setattr(chat_module, "FLASH_FADE", 0.02)
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        block = screen._msg_widgets[100]
+        block.flash()
+        assert block.has_class("flash-in")
+        await pilot.pause(0.3)
+        assert not block.has_class("flash-in")
+        assert not block.has_class("flash-out")
+
+
+async def test_enter_on_a_loaded_original_jumps_without_asking_for_anything():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        await pilot.press("up")
+        await pilot.press("up")
+        await pilot.pause()
+        pages = len(app.service.pages)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(app.service.pages) == pages, "the original was already on screen"
+        assert screen._selected_row == Row(100)
+        assert screen._msg_widgets[100].has_class("flash-in")
+
+
+async def test_enter_on_a_message_row_is_not_a_jump():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, QUOTED)
+        await pilot.press("up")  # the message itself, not its quote
+        await pilot.pause()
+        pages = len(app.service.pages)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(app.service.pages) == pages
+        assert screen._selected_row == Row(101), "Enter moved the cursor"
+
+
+# -- History in both directions --------------------------------------------------
+
+
+async def test_scrolling_down_loads_newer_and_scrolling_up_loads_older():
+    """After a jump the reader is stranded mid-history: both ends have to
+    page, and neither may yank the view while the content grows."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        await pilot.press("up")
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("enter")  # jump into the past
+        for _ in range(5):
+            await pilot.pause()
+        assert screen._at_live_edge is False
+        window = sorted(screen._msg_items)
+        assert window[0] > 100 and window[-1] < 199, "a window, not the whole channel"
+        pane = screen.query_one("#messages", MessagePane)
+
+        pane.scroll_end(animate=False)  # scrolled down to the end of the window
+        for _ in range(3):
+            await pilot.pause()
+        assert ("history", 0, window[-1]) in app.service.pages
+        assert max(screen._msg_items) > window[-1], "nothing newer was loaded"
+
+        newest_before = max(screen._msg_items)
+        pane.scroll_home(animate=False)  # and back up past the other end
+        for _ in range(3):
+            await pilot.pause()
+        assert ("history", window[0], 0) in app.service.pages
+        assert min(screen._msg_items) < window[0], "nothing older was loaded"
+        assert max(screen._msg_items) == newest_before, "the pane lost the new end"
+        # Growth above the fold is compensated for: the reader keeps the
+        # message they were looking at instead of being thrown to the new top.
+        assert pane.scroll_y > 0
+
+
+async def test_a_boundary_does_not_fire_twice_for_the_same_page():
+    """One page per gesture. A pane already holding the newest message, or one
+    with a request still in the air, asks for nothing."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        pages = len(app.service.pages)
+
+        assert screen._at_live_edge is True  # opening a channel lands on it
+        await screen._load_newer()
+        assert len(app.service.pages) == pages
+
+        screen._at_live_edge = False
+        screen._paging = True  # a page already in flight
+        await screen._load_newer()
+        await screen._load_older()
+        assert len(app.service.pages) == pages
+
+        screen._paging = False
+        screen._history_exhausted.add(11)  # nothing older left to ask for
+        await screen._load_older()
+        assert len(app.service.pages) == pages
+
+
+async def test_a_live_message_is_not_drawn_across_a_gap_in_history():
+    """While the pane is a window into the past, a new message belongs after
+    history that isn't loaded — drawing it at the bottom would claim it
+    followed the message above it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        await pilot.press("up")
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("enter")
+        for _ in range(5):
+            await pilot.pause()
+        assert screen._at_live_edge is False
+        app.service.on_message(
+            MessageItem(id=500, channel_id=11, sender="Alice", text="now", date=None)
+        )
+        await pilot.pause()
+        assert 500 not in screen._msg_widgets
+        assert not screen.query_one("#new-msg-pill", Static).has_class("hidden")
+
+
+# -- What a quote costs ----------------------------------------------------------
+
+
+def _reference(message_id, resolved=None, cached=None, kind=None):
+    reference = discord.MessageReference(
+        message_id=message_id,
+        channel_id=11,
+        type=kind or discord.MessageReferenceType.reply,
+    )
+    reference.resolved = resolved
+    if cached is not None:
+        reference._state = SimpleNamespace(_get_message=lambda _id: cached)
+    return reference
+
+
+def _original(name, text):
+    message = _FakeMessage(text)
+    message.author = SimpleNamespace(id=2, global_name=name)
+    return message
+
+
+def test_a_quote_is_read_from_the_payload_or_the_cache_and_never_fetched():
+    """The network budget covers quotes: this runs in the live event path, so
+    a lookup here would be one REST call per arriving reply — precisely the
+    traffic no human at a keyboard produces."""
+    service = DiscordService()
+    service.client = _FakeClient()
+    inlined = _original("Alice", "hello there")
+
+    # Discord inlines the answered message in the reply's own payload.
+    reply = _FakeMessage("answering", reference=_reference(42, resolved=inlined))
+    assert service._answered_by(reply) == (42, "Alice", "hello there")
+
+    # Not inlined: the client's own message cache, which is not the network.
+    reply = _FakeMessage("answering", reference=_reference(42, cached=inlined))
+    assert service._answered_by(reply) == (42, "Alice", "hello there")
+
+    # Neither. The id still comes back, so the UI can name what is missing and
+    # can still be asked to go and find it.
+    assert service._answered_by(_FakeMessage("a", reference=_reference(42))) == (
+        42,
+        "",
+        "",
+    )
+
+    # Discord says the original was deleted; the cache may still hold a copy,
+    # but drawing it would claim something exists.
+    deleted = _reference(42, cached=inlined)
+    deleted.resolved = discord.DeletedReferencedMessage(deleted)
+    assert service._answered_by(_FakeMessage("a", reference=deleted)) == (42, "", "")
+
+    # A forward reuses the same field to carry a snapshot, not an answer.
+    forward = _reference(
+        42, resolved=inlined, kind=discord.MessageReferenceType.forward
+    )
+    assert service._answered_by(_FakeMessage("a", reference=forward)) == (0, "", "")
+
+    # And an ordinary message answers nothing.
+    assert service._answered_by(_FakeMessage("a")) == (0, "", "")
+
+
+async def test_a_reply_carries_its_quote_onto_the_plain_model():
+    service = DiscordService()
+    service.client = _FakeClient()
+    reply = _FakeMessage(
+        "answering", reference=_reference(42, resolved=_original("Alice", "hello"))
+    )
+    item = service._to_item(reply)
+    assert item.is_reply
+    assert (item.reply_to_id, item.reply_to_sender, item.reply_to_text) == (
+        42,
+        "Alice",
+        "hello",
+    )
+
+
+async def test_a_jump_window_is_a_single_request_around_the_message():
+    """`around` has no cursor in the library, so the pagination loop cannot
+    come back for a second page — the one call is structural, not a promise."""
+    service = DiscordService()
+    seen = []
+
+    class Channel:
+        def history(self, *, limit, before=None, after=None, around=None):
+            seen.append((limit, before, after, around and around.id))
+
+            async def newest_first():
+                for index in (3, 2, 1):
+                    message = _FakeMessage(f"m{index}")
+                    message.id = index
+                    yield message
+
+            return newest_first()
+
+    service.client = _FakeClient()
+    service._get_channel = lambda _id: Channel()
+    items = await service.fetch_around(11, 42)
+    assert len(seen) == 1
+    limit, before, after, around = seen[0]
+    assert (before, after, around) == (None, None, 42)
+    assert limit <= 101, "Discord rejects a wider window than this"
+    assert [item.id for item in items] == [1, 2, 3], "a window must read oldest first"
+
+
+async def test_paging_forward_asks_for_what_comes_after_and_keeps_that_order():
+    service = DiscordService()
+    seen = []
+
+    class Channel:
+        def history(self, *, limit, before=None, after=None, around=None):
+            seen.append((before, after and after.id))
+
+            async def oldest_first():
+                for index in (1, 2, 3):  # what `after` yields, already in order
+                    message = _FakeMessage(f"m{index}")
+                    message.id = index
+                    yield message
+
+            return oldest_first()
+
+    service.client = _FakeClient()
+    service._get_channel = lambda _id: Channel()
+    items = await service.fetch_history(11, after_id=42)
+    assert seen == [(None, 42)]
+    # Only the `before` cases need reversing: with `after` the library has
+    # already handed them over oldest-first.
+    assert [item.id for item in items] == [1, 2, 3]
 
 
 # -- Ctrl+K palette -----------------------------------------------------------

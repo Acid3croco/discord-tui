@@ -56,3 +56,15 @@ class MessageItem:
     out: bool = False
     edited: bool = False
     attachments: int = 0
+    # What this message answers, when it is a reply. `reply_to_id` is set as
+    # soon as Discord sends a reply reference — even when the answered message
+    # itself could not be resolved, because the id alone is enough to jump to
+    # it. An empty `reply_to_sender` IS the "unresolved" marker: every real
+    # message has an author, so nothing else can leave it blank.
+    reply_to_id: int = 0
+    reply_to_sender: str = ""
+    reply_to_text: str = ""
+
+    @property
+    def is_reply(self) -> bool:
+        return bool(self.reply_to_id)

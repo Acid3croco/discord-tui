@@ -20,6 +20,7 @@ concurrent updates can't open the wrong channel.
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 from rich.text import Text
 from textual import events
@@ -28,6 +29,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import Screen
+from textual.widget import Widget
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
 from ..models import DM, DOWN, GROUP, LOST, UP, ChannelItem, GuildItem
@@ -35,6 +37,30 @@ from ..models import DM, DOWN, GROUP, LOST, UP, ChannelItem, GuildItem
 SIDEBAR_PREVIEW_LEN = 24
 PERSO_ID = 0  # the DM space's pseudo-guild id
 SHORTCODE = re.compile(r":[A-Za-z0-9_]+:")
+
+# A quote identifies the message it answers; it does not reproduce it. The
+# character cap keeps a long original down to about two lines at a usual pane
+# width, and `.msg-quote` caps the height for every other width.
+QUOTE_PREVIEW_LEN = 120
+QUOTE_UNAVAILABLE = "message unavailable"
+
+# How long a jumped-to message stays lit, and how long it then takes to fade.
+# The landing is instant and the fade is slow: the eye is drawn by the change,
+# and then given time to find it.
+FLASH_HOLD = 0.25
+FLASH_FADE = 1.0
+
+
+class Row(NamedTuple):
+    """One stop of the ↑/↓ selection cursor.
+
+    An ordinary message is one stop. A reply is two, because the quote it
+    carries points at a different message than the reply itself does, and
+    Enter has to be able to mean "the one being answered".
+    """
+
+    message_id: int
+    quote: bool = False
 
 
 class SpaceRow(ListItem):
@@ -83,38 +109,84 @@ class ChannelList(ListView):
 
 
 class MessageBlock(Vertical):
-    """One message, rendered as two widgets: the `sender  14:02` header and
-    the body.
+    """One message — and, when it answers another, the quote of the message it
+    answers, drawn tight above it.
 
-    They are deliberately separate. Textual's double-click selects the whole
-    widget it lands on (`Widget._on_click`, `chain == 2`), so a single widget
-    holding both would hand you the sender name and the timestamp every time
-    you tried to grab the text. Split, a double-click on the body copies just
-    the message, and one on the header copies just the attribution.
+    The pieces are deliberately separate widgets. Textual's double-click
+    selects the whole widget it lands on (`Widget._on_click`, `chain == 2`), so
+    one widget holding everything would hand you the sender name and the
+    timestamp every time you tried to grab the text. Split, a double-click on
+    the body copies just the message, one on the header just the attribution,
+    and one on the quote just what was answered.
+
+    The quote lives *inside* the block rather than above it so the one-line gap
+    between messages (`.msg { margin-top: 1 }`) falls above the pair: a quote
+    and its reply read as a single unit, separate messages do not. That in turn
+    is why the header and body need a wrapper of their own — the selection
+    cursor has to light up the message without lighting up the quote, because
+    they are two different stops.
     """
 
-    def __init__(self, item) -> None:
+    def __init__(self, item, quote: Text | None = None) -> None:
         super().__init__(classes="msg out" if item.out else "msg")
+        self.quote_row = (
+            Static(quote, classes="msg-quote") if quote is not None else None
+        )
         self._header = Static(_render_header(item), classes="msg-header")
         self._body = Static(_render_body(item), classes="msg-body")
+        self.message_row = Vertical(self._header, self._body, classes="msg-main")
+        self._flash_timer = None
 
     def compose(self) -> ComposeResult:
-        yield self._header
-        yield self._body
+        if self.quote_row is not None:
+            yield self.quote_row
+        yield self.message_row
 
     def update(self, item) -> None:
         self._header.update(_render_header(item))
         self._body.update(_render_body(item))
 
+    def update_quote(self, quote: Text) -> None:
+        if self.quote_row is not None:
+            self.quote_row.update(quote)
+
+    def flash(self) -> None:
+        """Light this message up, then let it fade — the tail of a jump.
+
+        Two classes rather than one, because Textual reads `transition` from
+        the styles that are in force *after* a change (`Stylesheet.replace_
+        rules`): a single class carrying both the colour and the fade would
+        fade in as well, and a landing that arrives gradually is exactly what
+        a flash must not do. So the colour lands with no transition in scope,
+        and leaves with one.
+        """
+        if self._flash_timer is not None:
+            self._flash_timer.stop()  # a second jump here restarts the flash
+        self.remove_class("flash-out", update=False)
+        self.add_class("flash-in")
+        self._flash_timer = self.set_timer(FLASH_HOLD, self._fade_flash)
+
+    def _fade_flash(self) -> None:
+        # One style update, not two: the fade only happens if the transition
+        # is already in force at the moment the colour goes away.
+        self.add_class("flash-out", update=False)
+        self.remove_class("flash-in")
+        self._flash_timer = self.set_timer(FLASH_FADE, self._end_flash)
+
+    def _end_flash(self) -> None:
+        self._flash_timer = None
+        self.remove_class("flash-out")
+
 
 class MessagePane(VerticalScroll):
-    """Message scroller that announces when the user reaches the top
-    (backfill older history) or the bottom (hide the new-message pill).
+    """Message scroller that announces when the user reaches either end, so
+    history can be paged in the direction they are actually reading.
 
     Having focus IS message-selection mode: nothing else in the app ever
-    focuses this pane, so ↑/↓ can walk the conversation message by message
-    instead of scrolling it by lines. → answers the message under the cursor,
-    ← rewrites it when it is one of yours.
+    focuses this pane, so ↑/↓ can walk the conversation stop by stop instead
+    of scrolling it by lines. → answers the message under the cursor, ←
+    rewrites it when it is one of yours, and Enter follows a quote back to the
+    message it came from.
     """
 
     BINDINGS = [
@@ -122,10 +194,14 @@ class MessagePane(VerticalScroll):
         Binding("down", "move(1)", "Newer", show=False),
         Binding("right", "reply", "Reply"),
         Binding("left", "edit", "Edit"),
+        Binding("enter", "jump", "Original"),
         Binding("escape", "cancel", "Cancel"),
     ]
 
     class NearTop(Message):
+        pass
+
+    class NearBottom(Message):
         pass
 
     class AtBottom(Message):
@@ -142,6 +218,9 @@ class MessagePane(VerticalScroll):
     class SelectEdit(Message):
         pass
 
+    class SelectJump(Message):
+        pass
+
     class SelectCancel(Message):
         pass
 
@@ -153,6 +232,9 @@ class MessagePane(VerticalScroll):
 
     def action_edit(self) -> None:
         self.post_message(self.SelectEdit())
+
+    def action_jump(self) -> None:
+        self.post_message(self.SelectJump())
 
     def action_cancel(self) -> None:
         self.post_message(self.SelectCancel())
@@ -166,7 +248,11 @@ class MessagePane(VerticalScroll):
         if new_value < 3 and new_value < old_value:
             self.post_message(self.NearTop())
         if new_value > old_value and self.at_bottom:
+            # Two announcements from one gesture, because reaching the bottom
+            # means two unrelated things: there is nothing new left to point
+            # at, and there may be more history to fetch.
             self.post_message(self.AtBottom())
+            self.post_message(self.NearBottom())
 
 
 class Composer(Input):
@@ -295,17 +381,27 @@ class ChatScreen(Screen):
         self.current_channel: ChannelItem | None = None
         self._space_labels: dict[int, Label] = {}
         self._channel_labels: dict[int, Label] = {}
-        self._msg_widgets: dict[int, Static] = {}
+        self._msg_widgets: dict[int, MessageBlock] = {}
         self._msg_items: dict[int, object] = {}
         # Message-selection cursor; None means the pane isn't in that mode.
-        self._selected_id: int | None = None
+        self._selected_row: Row | None = None
         self._loading_channel_id: int | None = None
         self._live_buffer: list = []
         # Transient typing hints: channel_id -> (names, timer).
         self._typing: dict[int, tuple[set[str], object]] = {}
-        self._backfilling = False
+        # One history page at a time, and only where there is more to get.
+        self._paging = False
         self._history_exhausted: set[int] = set()
+        # Whether the pane holds the newest messages. False after a jump into
+        # the past, which is the whole reason live messages can't simply be
+        # appended to whatever is on screen.
+        self._at_live_edge = True
         self._reconnect_timer = None
+
+    @property
+    def _selected_id(self) -> int | None:
+        """The message the cursor stands on, whichever of its rows that is."""
+        return self._selected_row.message_id if self._selected_row else None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -558,10 +654,20 @@ class ChatScreen(Screen):
             text.append("  (direct message)", style="dim")
         title.update(text)
 
-    async def _load_history(self, channel_id: int) -> None:
+    async def _load_history(self, channel_id: int, around_id: int = 0) -> None:
+        """Fill the pane from nothing: the newest page, or — with `around_id` —
+        a window of history centred on one message.
+
+        A jump replaces the pane instead of splicing its window into what was
+        already there. Splicing would leave a stretch of unloaded history
+        between the two ranges and draw them as if they were adjacent; closing
+        that gap means requests nobody asked for. A replaced pane is honest
+        about what it holds, and scrolling either way fills it a page at a
+        time.
+        """
         container = self.query_one("#messages", MessagePane)
         # Every marker points at widgets this reload is about to destroy.
-        self._select_message(None)
+        self._select_row(None)
         self._set_reply_target(None)
         self._set_edit_target(None)
         await container.remove_children()
@@ -570,8 +676,14 @@ class ChatScreen(Screen):
         self._set_pill(False)
         self._loading_channel_id = channel_id
         self._live_buffer = []
+        # Whatever was known about the far end of this channel described the
+        # old range, not the one about to be loaded.
+        self._history_exhausted.discard(channel_id)
         try:
-            messages = await self.app.service.fetch_history(channel_id)
+            if around_id:
+                messages = await self.app.service.fetch_around(channel_id, around_id)
+            else:
+                messages = await self.app.service.fetch_history(channel_id)
         except Exception as exc:
             self.notify(
                 f"Could not load messages: {exc}", severity="error", markup=False
@@ -581,13 +693,33 @@ class ChatScreen(Screen):
             self._loading_channel_id = None
         if self.current_channel is None or channel_id != self.current_channel.id:
             return  # user already moved on
-        for item in messages:
-            self._append_message(item)
+        # A window from the past stops short of the newest message, so the
+        # bottom of the pane is no longer where live messages belong.
+        self._at_live_edge = not around_id
+        # One batched mount rather than one per message: each mount is its own
+        # DOM update, and a page of them means a page of layout passes before
+        # anything is on screen. It is also what gives the widgets a size in
+        # time for a jump to have something to centre on.
+        widgets = self._new_blocks(messages)
+        if widgets:
+            await container.mount(*widgets)
+        if around_id:
+            # Anything live that arrived mid-fetch sits after history this
+            # window doesn't hold; the pill says it's down there.
+            if self._live_buffer:
+                self._set_pill(True)
+            self._live_buffer = []
+            self._resolve_quotes()
+            # After a refresh, so the widgets have been laid out and there is
+            # a height to centre against.
+            self.call_after_refresh(self._land_on, around_id)
+            return
         # Live messages that arrived mid-fetch are newer than history; the
         # id-based dedup in _append_message absorbs any overlap.
         for item in sorted(self._live_buffer, key=lambda m: m.id):
             self._append_message(item)
         self._live_buffer = []
+        self._resolve_quotes()
         container.scroll_end(animate=False)
         self._mark_channel_read(channel_id)
 
@@ -615,13 +747,54 @@ class ChatScreen(Screen):
 
     # -- Messages --------------------------------------------------------------
 
+    def _new_blocks(self, items) -> list[MessageBlock]:
+        """Build the blocks for a page, skipping what the pane already holds."""
+        widgets = []
+        for item in items:
+            if item.id in self._msg_widgets:
+                continue
+            widget = MessageBlock(item, self._quote_of(item))
+            self._msg_widgets[item.id] = widget
+            self._msg_items[item.id] = item
+            widgets.append(widget)
+        return widgets
+
     def _append_message(self, item) -> None:
-        if item.id in self._msg_widgets:
-            return
-        widget = MessageBlock(item)
-        self._msg_widgets[item.id] = widget
-        self._msg_items[item.id] = item
-        self.query_one("#messages", MessagePane).mount(widget)
+        widgets = self._new_blocks([item])
+        if widgets:
+            self.query_one("#messages", MessagePane).mount(*widgets)
+
+    def _quote_of(self, item) -> Text | None:
+        """The quote a reply carries, or None when it answers nothing.
+
+        Sources cheapest first: what the service already resolved out of the
+        payload or the client's message cache, then the messages this screen
+        happens to be holding. There is no fetch anywhere in this path — a
+        quote is context, and context is not worth a request.
+        """
+        if not item.is_reply:
+            return None
+        sender, text = item.reply_to_sender, item.reply_to_text
+        if not sender:
+            original = self._msg_items.get(item.reply_to_id)
+            if original is not None:
+                sender, text = original.sender, original.text
+        return _render_quote(sender, text)
+
+    def _resolve_quotes(self) -> None:
+        """Fill in quotes that had nothing to show when they were drawn.
+
+        A page of history often carries the very message a quote above it
+        couldn't name. A placeholder that stays wrong while the answer is on
+        screen is worse than one that was never needed.
+        """
+        for message_id, item in self._msg_items.items():
+            if not item.is_reply or item.reply_to_sender:
+                continue
+            original = self._msg_items.get(item.reply_to_id)
+            block = self._msg_widgets.get(message_id)
+            if original is not None and block is not None:
+                block.update_quote(_render_quote(original.sender, original.text))
 
     def _set_pill(self, visible: bool) -> None:
         self.query_one("#new-msg-pill", Static).set_class(not visible, "hidden")
@@ -630,19 +803,34 @@ class ChatScreen(Screen):
         self._set_pill(False)
 
     def on_message_pane_near_top(self, event: MessagePane.NearTop) -> None:
-        self.run_worker(self._load_older(), exclusive=True, group="backfill")
+        self.run_worker(self._load_older(), exclusive=True, group="paging")
 
-    async def _load_older(self) -> None:
+    def on_message_pane_near_bottom(self, event: MessagePane.NearBottom) -> None:
+        self.run_worker(self._load_newer(), exclusive=True, group="paging")
+
+    def _page_channel(self) -> ChannelItem | None:
+        """The channel a history page may be fetched for, or None.
+
+        One page per scroll gesture, in either direction: `_paging` is what
+        keeps a scroll that sits on a boundary from asking again while the
+        first request is still in the air, and an empty pane has no boundary
+        to ask about yet.
+        """
         channel = self.current_channel
         if (
-            self._backfilling
+            self._paging
             or channel is None
-            or channel.id in self._history_exhausted
             or self._loading_channel_id is not None
             or not self._msg_items
         ):
+            return None
+        return channel
+
+    async def _load_older(self) -> None:
+        channel = self._page_channel()
+        if channel is None or channel.id in self._history_exhausted:
             return
-        self._backfilling = True
+        self._paging = True
         channel_id = channel.id
         try:
             oldest = min(self._msg_items)
@@ -653,21 +841,19 @@ class ChatScreen(Screen):
                 self._history_exhausted.add(channel_id)
                 return
             container = self.query_one("#messages", MessagePane)
-            widgets = []
-            for item in older:
-                if item.id in self._msg_widgets:
-                    continue
-                widget = MessageBlock(item)
-                self._msg_widgets[item.id] = widget
-                self._msg_items[item.id] = item
-                widgets.append(widget)
+            widgets = self._new_blocks(older)
             if widgets:
                 await container.mount(*widgets, before=0)
+                self._resolve_quotes()
                 # Keep the previously-oldest message in view so the reader
-                # doesn't lose their place when content grows above.
+                # doesn't lose their place when content grows above. After a
+                # refresh, because a widget mounted a moment ago still has no
+                # height, and an anchor measured against nothing is no anchor.
                 anchor = self._msg_widgets.get(oldest)
                 if anchor is not None:
-                    container.scroll_to_widget(anchor, top=True, animate=False)
+                    container.call_after_refresh(
+                        container.scroll_to_widget, anchor, top=True, animate=False
+                    )
         except Exception as exc:
             self.notify(
                 f"Could not load older messages: {exc}",
@@ -675,7 +861,43 @@ class ChatScreen(Screen):
                 markup=False,
             )
         finally:
-            self._backfilling = False
+            self._paging = False
+
+    async def _load_newer(self) -> None:
+        """The mirror of _load_older, for a reader who jumped into the past.
+
+        Nothing is anchored here, deliberately: content mounted below the fold
+        cannot move what is above it, so the view stays exactly where it was.
+        Growth at the top is the only side that has to be compensated for.
+        """
+        channel = self._page_channel()
+        if channel is None or self._at_live_edge:
+            return
+        self._paging = True
+        channel_id = channel.id
+        try:
+            newest = max(self._msg_items)
+            newer = await self.app.service.fetch_history(channel_id, after_id=newest)
+            if self.current_channel is None or channel_id != self.current_channel.id:
+                return
+            if not newer:
+                # Caught up with the present: live messages belong at the
+                # bottom of this pane again.
+                self._at_live_edge = True
+                return
+            container = self.query_one("#messages", MessagePane)
+            widgets = self._new_blocks(newer)
+            if widgets:
+                await container.mount(*widgets)
+                self._resolve_quotes()
+        except Exception as exc:
+            self.notify(
+                f"Could not load newer messages: {exc}",
+                severity="error",
+                markup=False,
+            )
+        finally:
+            self._paging = False
 
     def on_chat_screen_incoming(self, event: Incoming) -> None:
         item = event.item
@@ -699,6 +921,14 @@ class ChatScreen(Screen):
             return
         if self._loading_channel_id == item.channel_id:
             self._live_buffer.append(item)
+            return
+        if not self._at_live_edge:
+            # The pane is a window into the past. This message follows history
+            # that isn't loaded, so putting it at the bottom would claim it
+            # came right after the message above it.
+            self._set_pill(True)
+            if not item.out:
+                self._mark_channel_read(item.channel_id)
             return
         pane = self.query_one("#messages", MessagePane)
         was_at_bottom = pane.at_bottom
@@ -748,7 +978,7 @@ class ChatScreen(Screen):
         if composer.editing == event.message_id:
             self._set_edit_target(None)
         if self._selected_id == event.message_id:
-            self._select_message(None)
+            self._select_row(None)
 
     def on_chat_screen_dirs_changed(self, event: DirsChanged) -> None:
         self.reload_sidebar()
@@ -802,20 +1032,70 @@ class ChatScreen(Screen):
             Text(_typing_text(entry[0]), style="italic cyan") if entry else ""
         )
 
-    # -- Selecting a message to answer or rewrite ------------------------------
+    # -- Selecting a message to answer, rewrite or follow ----------------------
 
-    def _select_message(self, message_id: int | None) -> None:
-        """Move the selection cursor, keeping it inside the visible pane."""
-        previous = self._msg_widgets.get(self._selected_id)
+    def _rows(self) -> list[Row]:
+        """Every selection stop, oldest first.
+
+        A reply contributes the quote it carries before itself, which is the
+        order they are drawn in and therefore the order ↑/↓ has to walk them.
+        """
+        rows: list[Row] = []
+        for message_id in sorted(self._msg_items):
+            if self._msg_items[message_id].is_reply:
+                rows.append(Row(message_id, quote=True))
+            rows.append(Row(message_id))
+        return rows
+
+    def _row_widget(self, row: Row | None) -> Widget | None:
+        """The widget a row lights up — the quote, or the message proper.
+
+        Never the block that holds both: it holds both.
+        """
+        if row is None:
+            return None
+        block = self._msg_widgets.get(row.message_id)
+        if block is None:
+            return None
+        return block.quote_row if row.quote else block.message_row
+
+    def _target_of(self, row: Row | None) -> int | None:
+        """The message a row's keys act on.
+
+        On a quote row that is the message being *answered*, not the one doing
+        the answering: the quote stands in for the original everywhere, so →
+        replies to it and ← rewrites it, the same message Enter travels to.
+        One row, one subject. A reply whose reference Discord couldn't even
+        name has no subject, and every key on it does nothing.
+        """
+        if row is None:
+            return None
+        if not row.quote:
+            return row.message_id
+        item = self._msg_items.get(row.message_id)
+        if item is None:
+            return None
+        return item.reply_to_id or None
+
+    def _select_row(self, row: Row | None, scroll: bool = True) -> None:
+        """Move the selection cursor, keeping it inside the visible pane.
+
+        `scroll=False` is for the one caller that has its own opinion about
+        where the pane should come to rest: keeping a row visible and centring
+        on it are different requests, and the deferred scroll this makes would
+        otherwise land last and win.
+        """
+        previous = self._row_widget(self._selected_row)
         if previous is not None:
             previous.remove_class("selected")
-        self._selected_id = message_id
-        widget = self._msg_widgets.get(message_id)
+        self._selected_row = row
+        widget = self._row_widget(row)
         if widget is not None:
             widget.add_class("selected")
-            self.query_one("#messages", MessagePane).scroll_to_widget(
-                widget, animate=False
-            )
+            if scroll:
+                self.query_one("#messages", MessagePane).scroll_to_widget(
+                    widget, animate=False
+                )
 
     def _set_reply_target(self, message_id: int | None) -> None:
         """Arm (or clear) the reply, moving the border along with it."""
@@ -840,50 +1120,91 @@ class ChatScreen(Screen):
             widget.add_class("editing")
 
     def _leave_selection(self) -> None:
-        self._select_message(None)
+        self._select_row(None)
         self.query_one("#composer", Composer).focus()
 
     def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
         if not self._msg_items:
             return
-        self._select_message(max(self._msg_items))
+        self._select_row(Row(max(self._msg_items)))
         self.query_one("#messages", MessagePane).focus()
 
     def on_message_pane_select_move(self, event: MessagePane.SelectMove) -> None:
-        order = sorted(self._msg_items)
-        if not order:
+        rows = self._rows()
+        if not rows:
             return
-        if self._selected_id not in self._msg_items:
+        if self._selected_row not in rows:
             # Focus arrived some other way (Tab) — ↑/↓ still mean the same
             # thing, so start where Up from the composer starts.
-            self._select_message(order[-1])
+            self._select_row(rows[-1])
             return
-        index = order.index(self._selected_id) + event.delta
+        index = rows.index(self._selected_row) + event.delta
         # Bounded, not wrapping: the ends of a conversation are places you can
         # bump into, and wrapping past them loses your bearings.
-        self._select_message(order[max(0, min(index, len(order) - 1))])
+        self._select_row(rows[max(0, min(index, len(rows) - 1))])
 
     def on_message_pane_select_reply(self, event: MessagePane.SelectReply) -> None:
-        if self._selected_id is not None:
+        target = self._target_of(self._selected_row)
+        if target is not None:
             self._set_edit_target(None)  # answering and rewriting are exclusive
-            self._set_reply_target(self._selected_id)
+            self._set_reply_target(target)
         self._leave_selection()
 
     def on_message_pane_select_edit(self, event: MessagePane.SelectEdit) -> None:
-        item = self._msg_items.get(self._selected_id)
+        item = self._msg_items.get(self._target_of(self._selected_row))
         if item is None or not item.out:
             # Discord rejects an edit to anyone else's message, so ← is
             # simply not a key there — quieter than an error the reader
-            # could do nothing about anyway.
+            # could do nothing about anyway. A quote of a message that isn't
+            # loaded is the same non-answer: there is nothing to put in the
+            # composer.
             return
         self._set_reply_target(None)
-        self._set_edit_target(self._selected_id)
+        self._set_edit_target(item.id)
         composer = self.query_one("#composer", Composer)
         composer.value = item.text
         # At the end, not the start: rewriting a message usually means adding
         # to it or fixing the tail of it.
         composer.cursor_position = len(item.text)
         self._leave_selection()
+
+    def on_message_pane_select_jump(self, event: MessagePane.SelectJump) -> None:
+        row = self._selected_row
+        if row is None or not row.quote:
+            return  # Enter is a jump only where there is somewhere to go
+        original_id = self._target_of(row)
+        if original_id is None:
+            return
+        if original_id in self._msg_widgets:
+            self._land_on(original_id)
+        elif self.current_channel is not None:
+            # Out of the loaded range: one window of history around it, which
+            # is one request, and only ever on this keystroke.
+            self.run_worker(
+                self._load_history(self.current_channel.id, around_id=original_id),
+                exclusive=True,
+                group="history",
+            )
+
+    def _land_on(self, message_id: int) -> None:
+        """Arrive at a jumped-to message: selected, centred, and flashed.
+
+        Centred rather than merely visible, because following a quote is about
+        reading what surrounded it — a message pinned to the bottom edge
+        answers half the question. Flashed because the jump itself is
+        instantaneous: nothing moves, so without the flash the reader has to
+        hunt for what changed.
+        """
+        block = self._msg_widgets.get(message_id)
+        if block is None:
+            return
+        # Selected, but not scrolled to: the centring below is the whole point
+        # of a jump, and it has to be the last word on where the pane rests.
+        self._select_row(Row(message_id), scroll=False)
+        self.query_one("#messages", MessagePane).scroll_to_widget(
+            block, center=True, animate=False, immediate=True
+        )
+        block.flash()
 
     def on_message_pane_select_cancel(self, event: MessagePane.SelectCancel) -> None:
         self._leave_selection()
@@ -930,8 +1251,16 @@ class ChatScreen(Screen):
             return
         open_id = self.current_channel.id if self.current_channel else None
         if channel_id == open_id:
-            self._append_message(item)
-            self.query_one("#messages", MessagePane).scroll_end(animate=False)
+            if self._at_live_edge:
+                self._append_message(item)
+                self.query_one("#messages", MessagePane).scroll_end(animate=False)
+            else:
+                # Sent while reading the past: the message went to the live
+                # edge, which isn't on screen. Going there is what Enter meant,
+                # and it costs the one page opening any channel costs.
+                self.run_worker(
+                    self._load_history(channel_id), exclusive=True, group="history"
+                )
         channel = self._find_channel(channel_id)
         if channel is not None:
             channel.last_message = item.text.replace("\n", " ")
@@ -1026,12 +1355,21 @@ class ChatScreen(Screen):
 
     def on_composer_scroll_request(self, event: Composer.ScrollRequest) -> None:
         container = self.query_one("#messages", MessagePane)
-        if event.to_end:
-            container.scroll_end(animate=False)
-        else:
+        if not event.to_end:
             # scroll_home lands at y=0, which also triggers NearTop and
             # backfills older history — Home keeps digging into the past.
             container.scroll_home(animate=False)
+            return
+        if self._at_live_edge or self.current_channel is None:
+            container.scroll_end(animate=False)
+            return
+        # The pane is a window into the past, so the end of it is not the end
+        # of the conversation. End means "back to now" — the one gesture that
+        # brings a stranded reader home without paging through everything in
+        # between.
+        self.run_worker(
+            self._load_history(self.current_channel.id), exclusive=True, group="history"
+        )
 
     def action_scroll_messages(self, direction: int) -> None:
         container = self.query_one("#messages", MessagePane)
@@ -1041,12 +1379,14 @@ class ChatScreen(Screen):
         if direction < 0 and container.scroll_y == 0:
             self.post_message(MessagePane.NearTop())
             return
+        if direction > 0 and container.at_bottom:
+            self.post_message(MessagePane.NearBottom())
+            return
         container.scroll_relative(y=direction * step, animate=False)
 
     def action_refresh(self) -> None:
         self.reload_sidebar()
         if self.current_channel is not None:
-            self._history_exhausted.discard(self.current_channel.id)
             self.run_worker(
                 self._load_history(self.current_channel.id),
                 exclusive=True,
@@ -1071,6 +1411,27 @@ def _render_body(item) -> Text:
         if item.text:
             text.append("\n")
         text.append(f"[{item.attachments} attachment(s)]", style="dim italic")
+    return text
+
+
+def _render_quote(sender: str, body: str) -> Text:
+    """The message a reply answers, drawn dim and italic above it.
+
+    Who wrote it, then what they wrote — flattened onto one line and cut short,
+    because a quote is there to identify a message, not to reproduce it. The
+    height cap in `.msg-quote` finishes the job at any pane width.
+    """
+    if not sender:
+        # Not in the payload, not in the client cache, not on screen. Saying so
+        # beats drawing a reply that appears to answer nothing at all.
+        return Text(QUOTE_UNAVAILABLE, style="dim italic")
+    text = Text(sender, style="dim italic")
+    preview = body.replace("\n", " ").strip()
+    if preview:
+        quoted = Text(preview, style="dim italic")
+        quoted.truncate(QUOTE_PREVIEW_LEN, overflow="ellipsis")
+        text.append("\n")
+        text.append_text(quoted)
     return text
 
 
