@@ -192,6 +192,13 @@ class MessagePane(VerticalScroll):
     BINDINGS = [
         Binding("up", "move(-1)", "Older", show=False),
         Binding("down", "move(1)", "Newer", show=False),
+        # ScrollableContainer, further up the MRO, binds these to page_up and
+        # page_down: they move the viewport and leave the cursor exactly where
+        # it was, so the next ↑ or ↓ yanks the pane back to it. Taking the keys
+        # here is what keeps the two together — while this pane has focus the
+        # screen's own PgUp binding never saw them.
+        Binding("pageup", "page(-1)", "Page up", show=False),
+        Binding("pagedown", "page(1)", "Page down", show=False),
         Binding("right", "reply", "Reply"),
         Binding("left", "edit", "Edit"),
         Binding("enter", "jump", "Original"),
@@ -212,6 +219,11 @@ class MessagePane(VerticalScroll):
             super().__init__()
             self.delta = delta
 
+    class SelectPage(Message):
+        def __init__(self, delta: int) -> None:
+            super().__init__()
+            self.delta = delta
+
     class SelectReply(Message):
         pass
 
@@ -226,6 +238,9 @@ class MessagePane(VerticalScroll):
 
     def action_move(self, delta: int) -> None:
         self.post_message(self.SelectMove(delta))
+
+    def action_page(self, delta: int) -> None:
+        self.post_message(self.SelectPage(delta))
 
     def action_reply(self) -> None:
         self.post_message(self.SelectReply())
@@ -1080,6 +1095,40 @@ class ChatScreen(Screen):
             return None
         return item.reply_to_id or None
 
+    def _visible_rows(self, rows: list[Row]) -> list[Row]:
+        """Of `rows`, the ones the reader can actually see.
+
+        Screen regions, not line arithmetic: how tall a row draws depends on
+        how its text wrapped, and only the layout knows that. Textual keeps a
+        region for every laid-out widget whether or not it is on screen — one
+        above the fold simply has a negative y — so the question is one
+        intersection per row. A widget mounted a moment ago has no region at
+        all and is correctly nowhere; every caller has a fallback for that.
+        """
+        window = self.query_one("#messages", MessagePane).scrollable_content_region
+        visible = []
+        for row in rows:
+            widget = self._row_widget(row)
+            if widget is not None and widget.region.overlaps(window):
+                visible.append(row)
+        return visible
+
+    def _reading_row(self, rows: list[Row]) -> Row:
+        """Where the cursor belongs when it is not anywhere useful yet.
+
+        The last row on screen: a conversation is read from the bottom, so ↑
+        from there walks back through what the reader is actually looking at.
+        The newest message is only that row while the pane rests at the live
+        edge — after paging it can be far below the fold, and starting there
+        would answer Up by throwing the view back to the end.
+
+        A pane with no measurable geometry (mounted a moment ago, nothing laid
+        out) names no visible row; the newest message is the honest fallback,
+        because that is where a fresh pane rests.
+        """
+        visible = self._visible_rows(rows)
+        return visible[-1] if visible else rows[-1]
+
     def _select_row(self, row: Row | None, scroll: bool = True) -> None:
         """Move the selection cursor, keeping it inside the visible pane.
 
@@ -1127,9 +1176,13 @@ class ChatScreen(Screen):
         self.query_one("#composer", Composer).focus()
 
     def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
-        if not self._msg_items:
+        rows = self._rows()
+        if not rows:
             return
-        self._select_row(Row(max(self._msg_items)))
+        # scroll=False: the reader paged to what they are looking at on
+        # purpose. Entering selection mode brings the cursor to them, never
+        # the view to the cursor.
+        self._select_row(self._reading_row(rows), scroll=False)
         self.query_one("#messages", MessagePane).focus()
 
     def on_message_pane_select_move(self, event: MessagePane.SelectMove) -> None:
@@ -1139,7 +1192,7 @@ class ChatScreen(Screen):
         if self._selected_row not in rows:
             # Focus arrived some other way (Tab) — ↑/↓ still mean the same
             # thing, so start where Up from the composer starts.
-            self._select_row(rows[-1])
+            self._select_row(self._reading_row(rows))
             return
         index = rows.index(self._selected_row) + event.delta
         # Bounded, not wrapping: the ends of a conversation are places you can
@@ -1374,18 +1427,76 @@ class ChatScreen(Screen):
             self._load_history(self.current_channel.id), exclusive=True, group="history"
         )
 
+    def on_message_pane_select_page(self, event: MessagePane.SelectPage) -> None:
+        self.action_scroll_messages(event.delta)
+
     def action_scroll_messages(self, direction: int) -> None:
+        """PgUp/PgDn: move the reader a page through the conversation.
+
+        With a selection cursor up, the cursor is what moves and the pane
+        follows it. A viewport that travels alone strands the cursor off
+        screen, and the next ↑ or ↓ then teleports the reader back to wherever
+        it was left. With no cursor there is nothing but the pane to move.
+        """
+        if self._selected_row is not None:
+            self._page_selection(direction)
+            return
         container = self.query_one("#messages", MessagePane)
-        # 90% of a page, so the old top edge stays visible as the new bottom
-        # (or vice versa) and the reader keeps their bearings.
-        step = max(1, round(container.container_size.height * 0.9))
         if direction < 0 and container.scroll_y == 0:
             self.post_message(MessagePane.NearTop())
             return
         if direction > 0 and container.at_bottom:
             self.post_message(MessagePane.NearBottom())
             return
-        container.scroll_relative(y=direction * step, animate=False)
+        container.scroll_relative(y=direction * _page_step(container), animate=False)
+
+    def _page_selection(self, direction: int) -> None:
+        """Walk the cursor about a page, and take the pane along with it.
+
+        The ends are walls, exactly as they are for ↑/↓. A cursor already
+        against one is a reader asking for what lies beyond it — the same
+        request the end of the pane makes, and the same page of history
+        answers it.
+        """
+        rows = self._rows()
+        if not rows:
+            return
+        if self._selected_row not in self._visible_rows(rows):
+            # The pane can move without the cursor — a mouse wheel, a backfill
+            # anchoring itself. Page from what is on screen rather than from a
+            # cursor the reader has lost sight of.
+            self._select_row(self._reading_row(rows), scroll=False)
+        index = rows.index(self._selected_row)
+        target = self._page_target(rows, index, direction)
+        if target == index:
+            self.post_message(
+                MessagePane.NearTop() if direction < 0 else MessagePane.NearBottom()
+            )
+            return
+        self._select_row(rows[target])
+
+    def _page_target(self, rows: list[Row], index: int, direction: int) -> int:
+        """The row about a page away from `rows[index]`, bounded by the ends.
+
+        Measured against where the rows were actually drawn rather than by
+        counting stops: how tall a message is depends on how its text wrapped
+        and on whether it carries a quote, and a page has to mean the same
+        amount of reading either way.
+        """
+        pane = self.query_one("#messages", MessagePane)
+        start = self._row_widget(rows[index])
+        if start is None:
+            return index
+        goal = start.region.y + direction * _page_step(pane)
+        target = index
+        while 0 <= target + direction < len(rows):
+            widget = self._row_widget(rows[target + direction])
+            if widget is None or not widget.region.height:
+                break  # not laid out yet: nothing measured to page past
+            target += direction
+            if direction * (widget.region.y - goal) >= 0:
+                break
+        return target
 
     def action_refresh(self) -> None:
         self.reload_sidebar()
@@ -1395,6 +1506,16 @@ class ChatScreen(Screen):
                 exclusive=True,
                 group="history",
             )
+
+
+def _page_step(pane: MessagePane) -> int:
+    """How far a page moves: 90% of the pane.
+
+    Not the whole of it, so the row the reader stopped on is still on screen
+    afterwards — the old top edge becomes the new bottom (or the other way
+    round) and they keep their bearings.
+    """
+    return max(1, round(pane.scrollable_content_region.height * 0.9))
 
 
 def _render_header(item) -> Text:

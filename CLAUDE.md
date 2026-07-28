@@ -144,6 +144,20 @@ the cursor in level 1 repaints level 2 without opening anything.
   it, → answers it, ← rewrites it when it is yours and loaded. One row, one
   subject. The mark lands on `.msg-quote` or `.msg-main`, never on the block
   that holds both, or the two stops would look like one.
+- **The selection cursor is never off screen.** PgUp/PgDn move the cursor
+  when there is one and scroll to it, and Up from an empty composer enters on
+  the last row actually visible, not on the newest message — a viewport that
+  travels alone strands the cursor, and the next ↑ teleports the reader back
+  to it. Which rows are visible is decided by intersecting each row widget's
+  `region` with the pane's `scrollable_content_region`: Textual keeps a region
+  for every laid-out widget whether or not it is on screen (above the fold it
+  simply has a negative y), and only a never-laid-out one is null — hence the
+  documented fallback to the newest message.
+- **`MessagePane` must bind every scroll key it wants to mean something else.**
+  `ScrollableContainer` sits in its MRO and binds up/down/left/right/home/end/
+  pageup/pagedown; while the pane has focus those win over any screen-level
+  binding of the same key. PgUp/PgDn were the screen's alone, so they silently
+  did nothing but scroll the moment message-selection had focus.
 - **Live messages arriving during a history fetch are buffered**
   (`_live_buffer`) and flushed after the batch, else they render above older
   history.

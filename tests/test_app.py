@@ -1504,6 +1504,158 @@ async def test_enter_on_a_message_row_is_not_a_jump():
         assert screen._selected_row == Row(101), "Enter moved the cursor"
 
 
+# -- Paging and the selection cursor ---------------------------------------------
+#
+# PgUp/PgDn used to move the viewport and nothing else, so a reader who paged
+# up left the cursor a page or ten below — and the next ↑ or ↓ teleported the
+# pane back down to it. The cursor and what the reader can see are the same
+# thing; these tests hold them together. Note that while the message pane has
+# focus these keys are ITS bindings: ScrollableContainer, further up the MRO,
+# binds them to plain scrolling, and the screen-level binding never sees them.
+
+
+def _visible_message_ids(screen) -> list[int]:
+    """The messages whose own row is on screen right now.
+
+    Textual keeps a region for every laid-out widget, on screen or not, so a
+    row is visible exactly when its region meets the pane's.
+    """
+    window = screen.query_one("#messages", MessagePane).scrollable_content_region
+    return [
+        message_id
+        for message_id in sorted(screen._msg_items)
+        if screen._msg_widgets[message_id].message_row.region.overlaps(window)
+    ]
+
+
+async def test_pgup_moves_the_selection_cursor_and_not_only_the_view():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        pane = screen.query_one("#messages", MessagePane)
+        await pilot.press("up")  # selection mode, on the newest message
+        await pilot.pause()
+        started_on = screen._selected_id
+        started_at = pane.scroll_y
+        assert pane.max_scroll_y > 0, "the conversation must overflow the pane"
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert pane.scroll_y < started_at, "the pane did not move"
+        assert screen._selected_id < started_on, "the cursor stayed behind"
+        assert screen._selected_id in _visible_message_ids(screen)
+        # A page, not a step: ↑ alone would have moved one row.
+        assert started_on - screen._selected_id > 1
+
+
+async def test_pgdn_moves_the_selection_cursor_back_down_with_the_view():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        pane = screen.query_one("#messages", MessagePane)
+        await pilot.press("up")
+        await pilot.pause()
+        for _ in range(3):
+            await pilot.press("pageup")
+            await pilot.pause()
+        went_up_to = screen._selected_id
+        came_to_rest_at = pane.scroll_y
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert pane.scroll_y > came_to_rest_at, "the pane did not move"
+        assert screen._selected_id > went_up_to, "the cursor stayed behind"
+        assert screen._selected_id in _visible_message_ids(screen)
+
+
+async def test_paging_the_selection_bumps_into_the_ends_instead_of_wrapping():
+    """The ends of a conversation are places you bump into — the same rule ↑/↓
+    follow, because wrapping past them loses your bearings entirely."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        await pilot.press("up")
+        await pilot.pause()
+        for _ in range(30):  # far more presses than there are pages
+            await pilot.press("pageup")
+            await pilot.pause()
+        assert screen._selected_id == min(screen._msg_items)
+        assert screen._selected_id == 100, "the whole channel should be loaded"
+        for _ in range(30):
+            await pilot.press("pagedown")
+            await pilot.pause()
+        assert screen._selected_id == max(screen._msg_items) == 199
+        assert screen._selected_id in _visible_message_ids(screen)
+
+
+async def test_pgup_on_the_oldest_message_still_asks_for_older_history():
+    """A cursor against the first row is a reader asking for what is behind it
+    — the same request the top of the pane makes.
+
+    Nothing here scrolls: the conversation is one message and fits on screen,
+    so the ask can only have come from the wall.
+    """
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        screen = app.screen
+        pane = screen.query_one("#messages", MessagePane)
+        assert set(screen._msg_items) == {100}
+        await pilot.press("up")  # selection mode, on the only message there is
+        await pilot.pause()
+        assert pane.max_scroll_y == 0, "this conversation must fit on screen"
+        assert screen._selected_row == Row(100)
+        await pilot.press("pageup")
+        await pilot.pause()
+        await pilot.pause()
+        assert set(screen._msg_items) == {99, 100}
+
+
+async def test_pgdn_on_the_newest_message_still_asks_for_newer_history():
+    """The mirror, for a pane a jump has left in the past: a cursor against
+    the last row asks for what comes after it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        one = [
+            MessageItem(id=100, channel_id=11, sender="Alice", text="only", date=None)
+        ]
+        screen = await _open_dm_holding(app, pilot, one)
+        screen._at_live_edge = False  # as a jump into the past leaves it
+        pane = screen.query_one("#messages", MessagePane)
+        assert pane.max_scroll_y == 0, "this conversation must fit on screen"
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_row == Row(100)
+        await pilot.press("pagedown")
+        await pilot.pause()
+        await pilot.pause()
+        assert ("history", 0, 100) in app.service.pages
+        # Nothing newer came back, so the pane holds the present again.
+        assert screen._at_live_edge is True
+
+
+async def test_up_after_paging_selects_a_message_that_is_on_screen():
+    """PgUp works from the composer too — and after it, the newest message is
+    nowhere near the reader. Entering selection mode there has to land on
+    something they can see, and must not move the pane to do it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _open_dm_holding(app, pilot, _hundred_messages())
+        pane = screen.query_one("#messages", MessagePane)
+        newest = max(screen._msg_items)
+        for _ in range(2):
+            await pilot.press("pageup")  # focus stays in the composer
+            await pilot.pause()
+        assert screen.query_one("#composer", Composer).has_focus
+        assert screen._selected_row is None
+        resting_at = pane.scroll_y
+        on_screen = _visible_message_ids(screen)
+        assert newest not in on_screen, "the newest must have left the view"
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_id != newest, "the cursor jumped back to the end"
+        assert screen._selected_id in on_screen
+        assert pane.scroll_y == resting_at, "entering selection moved the reader"
+
+
 # -- History in both directions --------------------------------------------------
 
 
