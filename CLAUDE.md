@@ -59,12 +59,24 @@ the cursor in level 1 repaints level 2 without opening anything.
   answering a message costs the same single REST call any send costs.
   `channel.get_partial_message()` would be equally free, but `GroupChannel`
   doesn't have it and group DMs are a first-class channel kind here.
+- **An edit is one PATCH, never a fetch-then-edit.** `edit()` goes through
+  `client.get_partial_messageable(id).get_partial_message(id)`: `PartialMessage`
+  type-checks the channel it is handed and skips that check entirely for a
+  partial messageable, which is what makes it the one construction DMs, group
+  DMs and guild channels share. Don't reach for a cached `Message.edit()`
+  either — in this release its `suppress=False` default is always sent, which
+  can unsuppress embeds the user never touched.
 - **Focus on the message pane IS message-selection mode.** No flow focuses it
   except Up from an empty composer, so ↑/↓ can walk the conversation message
   by message rather than scrolling it; Tab still reaches it, and lands on the
-  newest message rather than on dead keys. The selection cursor and the armed reply are two
-  different marks (`.msg.selected`, `.msg.replying`) because the second
-  outlives the first.
+  newest message rather than on dead keys. The selection cursor and what it
+  armed are different marks (`.msg.selected`, `.msg.replying`, `.msg.editing`)
+  because the second outlives the first. All three colour the gutter reserved
+  by `.msg { border-left: blank }` — a mark that grows the border shoves the
+  whole conversation down.
+- **A reply and an edit are mutually exclusive**, and arming either clears the
+  other. `Composer` holds both ids for the same reason it holds `reply_to`
+  alone: `_on_key` decides synchronously what Escape means.
 - **`Composer._on_key` swallows Escape only while a reply is armed.** The
   screen binds Escape to the sidebar walk, and a widget that stops the key
   beats every non-priority binding above it — so disarming has to be

@@ -8,6 +8,7 @@ methods unconditionally, so FakeService must grow whenever the service does.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import discord
 import pytest
@@ -132,6 +133,7 @@ class FakeService:
         self.on_connection = None
         self.acked: list[int] = []
         self.sent: list[tuple[int, str, int | None]] = []
+        self.edited: list[tuple[int, int, str]] = []
 
     def list_dms(self):
         return [ChannelItem(**vars(c)) for c in DMS]
@@ -175,6 +177,18 @@ class FakeService:
         self.sent.append((channel_id, text, reply_to))
         return MessageItem(
             id=200, channel_id=channel_id, sender="You", text=text, date=None, out=True
+        )
+
+    async def edit(self, channel_id, message_id, text):
+        self.edited.append((channel_id, message_id, text))
+        return MessageItem(
+            id=message_id,
+            channel_id=channel_id,
+            sender="You",
+            text=text,
+            date=None,
+            out=True,
+            edited=True,
         )
 
     async def mark_read(self, channel_id):
@@ -638,6 +652,18 @@ async def _open_dm_with_three_messages(app, pilot):
     await pilot.pause()
 
 
+async def _open_dm_with_a_message_of_ours(app, pilot):
+    """Alice's message (100) from history, then one of ours (303) on top —
+    the only kind Left can rewrite."""
+    await _open_first_dm(pilot)
+    app.service.on_message(
+        MessageItem(
+            id=303, channel_id=11, sender="You", text="my typo", date=None, out=True
+        )
+    )
+    await pilot.pause()
+
+
 async def test_up_in_an_empty_composer_selects_the_newest_message():
     app = _chat_host()
     async with app.run_test() as pilot:
@@ -803,6 +829,169 @@ async def test_left_in_an_empty_composer_still_reaches_the_channel_list():
         assert app.screen.query_one("#channels", ChannelList).has_focus
 
 
+# -- Editing a message ---------------------------------------------------------
+
+
+async def test_left_on_your_own_message_loads_it_into_the_composer():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        await pilot.press("up")  # selection mode, on our own message
+        await pilot.pause()
+        assert screen._selected_id == 303
+        await pilot.press("left")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.has_focus
+        assert composer.editing == 303
+        assert composer.value == "my typo"
+        # At the end: rewriting usually means fixing the tail, not the head.
+        assert composer.cursor_position == len("my typo")
+        assert screen._msg_widgets[303].has_class("editing")
+        # The selection cursor is gone; only the edit mark is left.
+        assert screen._selected_id is None
+        assert not screen._msg_widgets[303].has_class("selected")
+
+
+async def test_left_on_someone_elses_message_does_nothing_at_all():
+    """Discord rejects editing another account's message, so the UI never
+    offers it — and offering nothing means changing nothing."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.press("up")  # Alice's message
+        await pilot.pause()
+        assert screen._selected_id == 100
+        await pilot.press("left")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.editing is None
+        assert composer.value == ""
+        assert screen._selected_id == 100, "the selection moved"
+        assert screen.query_one("#messages", MessagePane).has_focus
+        assert not any(w.has_class("editing") for w in screen._msg_widgets.values())
+
+
+async def test_enter_while_editing_rewrites_that_message_and_leaves_edit_mode():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("left")
+        await pilot.pause()
+        for ch in "!!":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.service.edited == [(11, 303, "my typo!!")]
+        assert app.service.sent == [], "an edit must not send a new message"
+        composer = screen.query_one("#composer", Composer)
+        assert composer.editing is None
+        assert composer.value == ""
+        assert not screen._msg_widgets[303].has_class("editing")
+        # The rewrite lands without waiting for the gateway to echo it back.
+        assert screen._msg_items[303].text == "my typo!!"
+
+
+async def test_escape_while_editing_clears_the_composer_and_stays_in_it():
+    """The composer holds a copy of the message, not something the user typed,
+    so dropping the edit drops that with it — without walking to the sidebar."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("left")
+        await pilot.pause()
+        composer = screen.query_one("#composer", Composer)
+        assert composer.value == "my typo"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert composer.has_focus, "cancelling an edit must not also leave"
+        assert composer.editing is None
+        assert composer.value == ""
+        assert not screen._msg_widgets[303].has_class("editing")
+        # The second Escape behaves as it always has.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert screen.query_one("#channels", ChannelList).has_focus
+
+
+async def test_arming_an_edit_disarms_the_reply_and_the_other_way_round():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        composer = screen.query_one("#composer", Composer)
+        await pilot.press("up")
+        await pilot.press("right")  # answering our own message
+        await pilot.pause()
+        assert composer.reply_to == 303
+        await pilot.press("up")
+        await pilot.press("left")  # …now rewriting it instead
+        await pilot.pause()
+        assert composer.editing == 303
+        assert composer.reply_to is None
+        assert not screen._msg_widgets[303].has_class("replying")
+        composer.value = ""  # Up only reaches the conversation from an empty one
+        await pilot.press("up")
+        await pilot.press("right")  # …and back to answering
+        await pilot.pause()
+        assert composer.reply_to == 303
+        assert composer.editing is None
+        assert not screen._msg_widgets[303].has_class("editing")
+
+
+async def test_left_in_an_empty_composer_still_reaches_the_channel_list_while_editing():
+    """Left means two things a keystroke apart — rewrite the selected message,
+    or leave the composer. Arming the first must not swallow the second."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        await pilot.press("up")
+        await pilot.press("left")  # into edit mode
+        await pilot.pause()
+        composer = app.screen.query_one("#composer", Composer)
+        composer.value = ""
+        await pilot.press("left")
+        await pilot.pause()
+        assert app.screen.query_one("#channels", ChannelList).has_focus
+
+
+async def test_deleting_the_message_being_edited_disarms_the_edit():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        await pilot.press("up")
+        await pilot.press("left")
+        await pilot.pause()
+        composer = app.screen.query_one("#composer", Composer)
+        assert composer.editing == 303
+        app.service.on_delete(11, 303)
+        await pilot.pause()
+        assert composer.editing is None
+
+
+async def test_a_failed_edit_hands_the_rewrite_back_still_armed():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_dm_with_a_message_of_ours(app, pilot)
+        screen = app.screen
+        composer = screen.query_one("#composer", Composer)
+        screen._restore_composer(12, "nope", editing=303)  # the other DM
+        assert composer.value == ""
+        assert composer.editing is None
+        screen._restore_composer(11, "nope", editing=303)  # the open one
+        assert composer.value == "nope"
+        assert composer.editing == 303
+
+
 # -- Custom emotes and send pacing ---------------------------------------------
 
 
@@ -910,6 +1099,44 @@ async def test_a_failed_send_is_not_restored_into_another_conversation():
         screen._restore_composer(11, "yo", 301)  # the open one
         assert composer.value == "yo"
         assert composer.reply_to == 301
+
+
+async def test_an_edit_patches_one_message_without_fetching_it_first():
+    """The network budget covers edits too: a partial messageable is built from
+    the channel id the UI already holds, so a rewrite costs a single PATCH —
+    and it is the one construction group DMs share with every other kind."""
+    service = DiscordService()
+    seen = []
+
+    class Partial:
+        async def edit(self, content=None):
+            seen.append(content)
+            return _FakeMessage(content)
+
+    class PartialChannel:
+        def get_partial_message(self, message_id):
+            seen.append(message_id)
+            return Partial()
+
+    client = _FakeClient()
+    client.get_partial_messageable = lambda channel_id, **kw: (
+        seen.append(channel_id) or PartialChannel()
+    )
+    service.client = client
+    service._get_channel = lambda _id: object()  # in cache, never touched
+    item = await service.edit(11, 42, "fixed")
+    assert seen == [11, 42, "fixed"]
+    assert item.text == "fixed"
+
+
+def test_a_group_dm_is_exactly_why_the_edit_goes_through_a_partial_messageable():
+    """`GroupChannel` has no get_partial_message, and PartialMessage refuses a
+    group channel outright — the trap this design exists to avoid."""
+    assert not hasattr(discord.GroupChannel, "get_partial_message")
+    assert hasattr(discord.DMChannel, "get_partial_message")
+    group = SimpleNamespace(type=discord.ChannelType.group, _state=None, id=1)
+    with pytest.raises(TypeError):
+        discord.PartialMessage(channel=group, id=2)
 
 
 # -- Ctrl+K palette -----------------------------------------------------------

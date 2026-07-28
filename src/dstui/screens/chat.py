@@ -113,13 +113,15 @@ class MessagePane(VerticalScroll):
 
     Having focus IS message-selection mode: nothing else in the app ever
     focuses this pane, so ↑/↓ can walk the conversation message by message
-    instead of scrolling it by lines.
+    instead of scrolling it by lines. → answers the message under the cursor,
+    ← rewrites it when it is one of yours.
     """
 
     BINDINGS = [
         Binding("up", "move(-1)", "Older", show=False),
         Binding("down", "move(1)", "Newer", show=False),
         Binding("right", "reply", "Reply"),
+        Binding("left", "edit", "Edit"),
         Binding("escape", "cancel", "Cancel"),
     ]
 
@@ -137,6 +139,9 @@ class MessagePane(VerticalScroll):
     class SelectReply(Message):
         pass
 
+    class SelectEdit(Message):
+        pass
+
     class SelectCancel(Message):
         pass
 
@@ -145,6 +150,9 @@ class MessagePane(VerticalScroll):
 
     def action_reply(self) -> None:
         self.post_message(self.SelectReply())
+
+    def action_edit(self) -> None:
+        self.post_message(self.SelectEdit())
 
     def action_cancel(self) -> None:
         self.post_message(self.SelectCancel())
@@ -164,8 +172,8 @@ class MessagePane(VerticalScroll):
 class Composer(Input):
     """The message input. When empty, navigation keys act on the conversation
     instead of the (nonexistent) text: Left returns to the channel list, Up
-    starts picking a message to reply to, Home/End jump to the top/bottom of
-    the conversation."""
+    starts picking a message to answer or rewrite, Home/End jump to the
+    top/bottom of the conversation."""
 
     BINDINGS = [
         # Textual binds both of these to delete_right_word — forward deletion,
@@ -182,10 +190,12 @@ class Composer(Input):
         # and back would leave a half-typed message selected, and the next
         # keystroke would silently replace all of it.
         super().__init__(select_on_focus=False, **kwargs)
-        # The message the next send answers. It lives here, not on the screen,
+        # The message the next send answers, and the one the next send
+        # rewrites instead of sending. They live here, not on the screen,
         # because _on_key has to decide synchronously whether Escape disarms
-        # the reply or walks out to the sidebar.
+        # one of them or walks out to the sidebar. Never both at once.
         self.reply_to: int | None = None
+        self.editing: int | None = None
 
     class FocusChannels(Message):
         pass
@@ -196,19 +206,26 @@ class Composer(Input):
     class CancelReply(Message):
         pass
 
+    class CancelEdit(Message):
+        pass
+
     class ScrollRequest(Message):
         def __init__(self, to_end: bool) -> None:
             super().__init__()
             self.to_end = to_end
 
     async def _on_key(self, event: events.Key) -> None:
-        if event.key == "escape" and self.reply_to is not None:
+        if event.key == "escape" and (
+            self.reply_to is not None or self.editing is not None
+        ):
             # Swallowing the key here is what beats the screen's escape→sidebar
-            # binding, and it only happens while a reply is armed: cancelling
-            # the thing you just aimed at is the nearer intent.
+            # binding, and it only happens while one of the two is armed:
+            # cancelling the thing you just aimed at is the nearer intent.
             event.stop()
             event.prevent_default()
-            self.post_message(self.CancelReply())
+            self.post_message(
+                self.CancelEdit() if self.editing is not None else self.CancelReply()
+            )
             return
         if not self.value and event.key in ("left", "up", "home", "end"):
             event.stop()
@@ -543,9 +560,10 @@ class ChatScreen(Screen):
 
     async def _load_history(self, channel_id: int) -> None:
         container = self.query_one("#messages", MessagePane)
-        # Both markers point at widgets this reload is about to destroy.
+        # Every marker points at widgets this reload is about to destroy.
         self._select_message(None)
         self._set_reply_target(None)
+        self._set_edit_target(None)
         await container.remove_children()
         self._msg_widgets.clear()
         self._msg_items.clear()
@@ -722,10 +740,13 @@ class ChatScreen(Screen):
         self._msg_items.pop(event.message_id, None)
         if widget is not None:
             widget.remove()
-        # An armed reply to a message that no longer exists would only fail at
-        # send time, long after the reader could tell why.
-        if self.query_one("#composer", Composer).reply_to == event.message_id:
+        # An armed reply or edit aimed at a message that no longer exists would
+        # only fail at send time, long after the reader could tell why.
+        composer = self.query_one("#composer", Composer)
+        if composer.reply_to == event.message_id:
             self._set_reply_target(None)
+        if composer.editing == event.message_id:
+            self._set_edit_target(None)
         if self._selected_id == event.message_id:
             self._select_message(None)
 
@@ -781,7 +802,7 @@ class ChatScreen(Screen):
             Text(_typing_text(entry[0]), style="italic cyan") if entry else ""
         )
 
-    # -- Selecting a message to reply to ---------------------------------------
+    # -- Selecting a message to answer or rewrite ------------------------------
 
     def _select_message(self, message_id: int | None) -> None:
         """Move the selection cursor, keeping it inside the visible pane."""
@@ -806,6 +827,17 @@ class ChatScreen(Screen):
         widget = self._msg_widgets.get(message_id)
         if widget is not None:
             widget.add_class("replying")
+
+    def _set_edit_target(self, message_id: int | None) -> None:
+        """Arm (or clear) the edit, moving the mark along with it."""
+        composer = self.query_one("#composer", Composer)
+        previous = self._msg_widgets.get(composer.editing)
+        if previous is not None:
+            previous.remove_class("editing")
+        composer.editing = message_id
+        widget = self._msg_widgets.get(message_id)
+        if widget is not None:
+            widget.add_class("editing")
 
     def _leave_selection(self) -> None:
         self._select_message(None)
@@ -833,7 +865,24 @@ class ChatScreen(Screen):
 
     def on_message_pane_select_reply(self, event: MessagePane.SelectReply) -> None:
         if self._selected_id is not None:
+            self._set_edit_target(None)  # answering and rewriting are exclusive
             self._set_reply_target(self._selected_id)
+        self._leave_selection()
+
+    def on_message_pane_select_edit(self, event: MessagePane.SelectEdit) -> None:
+        item = self._msg_items.get(self._selected_id)
+        if item is None or not item.out:
+            # Discord rejects an edit to anyone else's message, so ← is
+            # simply not a key there — quieter than an error the reader
+            # could do nothing about anyway.
+            return
+        self._set_reply_target(None)
+        self._set_edit_target(self._selected_id)
+        composer = self.query_one("#composer", Composer)
+        composer.value = item.text
+        # At the end, not the start: rewriting a message usually means adding
+        # to it or fixing the tail of it.
+        composer.cursor_position = len(item.text)
         self._leave_selection()
 
     def on_message_pane_select_cancel(self, event: MessagePane.SelectCancel) -> None:
@@ -841,6 +890,12 @@ class ChatScreen(Screen):
 
     def on_composer_cancel_reply(self, event: Composer.CancelReply) -> None:
         self._set_reply_target(None)
+
+    def on_composer_cancel_edit(self, event: Composer.CancelEdit) -> None:
+        # The composer holds a copy of the message, not something the user
+        # typed — dropping the edit has to drop that with it.
+        self._set_edit_target(None)
+        self.query_one("#composer", Composer).value = ""
 
     # -- Composer --------------------------------------------------------------
 
@@ -851,9 +906,17 @@ class ChatScreen(Screen):
         if self.current_channel is None:
             self.notify("Open a channel first (Esc, then Enter on a channel).")
             return
-        reply_to = self.query_one("#composer", Composer).reply_to
-        self._set_reply_target(None)
+        composer = self.query_one("#composer", Composer)
         event.input.value = ""
+        if composer.editing is not None:
+            message_id = composer.editing
+            self._set_edit_target(None)
+            self.run_worker(
+                self._edit(self.current_channel.id, message_id, text), group="send"
+            )
+            return
+        reply_to = composer.reply_to
+        self._set_reply_target(None)
         self.run_worker(
             self._send(self.current_channel.id, text, reply_to), group="send"
         )
@@ -875,15 +938,32 @@ class ChatScreen(Screen):
             channel.last_message_id = item.id
             self._refresh_channel_row(channel)
 
-    def _restore_composer(
-        self, channel_id: int, text: str, reply_to: int | None
-    ) -> None:
-        """Hand a failed send back — but only to the conversation it came from.
+    async def _edit(self, channel_id: int, message_id: int, text: str) -> None:
+        try:
+            item = await self.app.service.edit(channel_id, message_id, text)
+        except Exception as exc:
+            self.notify(f"Edit failed: {exc}", severity="error", markup=False)
+            self._restore_composer(channel_id, text, editing=message_id)
+            return
+        # The gateway echoes the same edit back a moment later; taking the same
+        # route here means the rewrite lands the instant Discord accepts it,
+        # and the second pass is a no-op.
+        self.post_message(self.Edited(item))
 
-        The send is a worker, so the reader can have moved on while it was in
+    def _restore_composer(
+        self,
+        channel_id: int,
+        text: str,
+        reply_to: int | None = None,
+        editing: int | None = None,
+    ) -> None:
+        """Hand a failed send or edit back — but only to the conversation it
+        came from.
+
+        Either one is a worker, so the reader can have moved on while it was in
         flight. Dropping the text into whatever composer is open now would be
-        bad enough; dropping a reply aimed at a message in the *other* channel
-        arms a target Discord will reject on the next Enter.
+        bad enough; dropping a reply or an edit aimed at a message in the
+        *other* channel arms a target Discord will reject on the next Enter.
         """
         open_id = self.current_channel.id if self.current_channel else None
         composer = self.query_one("#composer", Composer)
@@ -891,7 +971,9 @@ class ChatScreen(Screen):
             return  # moved on, or typed since the failure — clobber neither
         composer.value = text
         composer.cursor_position = len(text)
-        self._set_reply_target(reply_to)  # comes back aimed where it was
+        # Comes back aimed where it was.
+        self._set_reply_target(reply_to)
+        self._set_edit_target(editing)
 
     # -- Actions ---------------------------------------------------------------
 

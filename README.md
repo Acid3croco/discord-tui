@@ -91,11 +91,14 @@ it dies mid-session, a banner appears across the top.
 | `Enter` | composer | send |
 | `Esc` | anywhere | walk outward: composer → channels → servers |
 | `←` | empty composer | back to the channel list |
-| `↑` | empty composer | pick a message to reply to |
+| `↑` | empty composer | pick a message to answer or rewrite |
 | `↑`/`↓` | picking a message | move through the conversation |
 | `→` | picking a message | reply to it, back to the composer |
+| `←` | picking one of yours | edit it: the text lands in the composer |
 | `Esc` | picking a message | back to the composer, nothing armed |
 | `Esc` | composer, reply armed | cancel the reply |
+| `Esc` | composer, editing | cancel the edit and clear the composer |
+| `Enter` | composer, editing | replace that message instead of sending |
 | `PgUp`/`PgDn` | in a conversation | scroll (focus stays in the composer) |
 | `Home`/`End` | empty composer | top (loads older) / bottom |
 | `Ctrl+K` | anywhere | palette: jump to any DM, group or channel |
@@ -113,6 +116,8 @@ browse every server without opening anything — no network, no read receipts.
 - Direct messages, group DMs, and server text channels — read and write
 - Replies: `↑` from an empty composer picks the message, `→` arms it, and the
   one you are answering keeps a border until you send or press `Esc`
+- Editing your own messages: `←` on one of yours loads its text into the
+  composer, marks it in a second colour, and the next `Enter` rewrites it
 - Live messages, edits and deletions
 - Unread markers and mention badges on both sidebar levels
 - Typing indicators
@@ -132,7 +137,7 @@ browse every server without opening anything — no network, no read receipts.
   would mean per-emote downloads and terminal graphics protocols that fight
   Textual's renderer
 - No threads, no forum channels, no voice
-- No reactions, no message editing or deletion
+- No reactions, no message deletion
 - Edits to messages that fell out of the client cache are missed
 
 ## License
