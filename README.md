@@ -15,6 +15,8 @@ bots cannot see your DMs or the servers you are in.
 │ ★ Perso │ #general     │ Alice  14:02                 │
 │ ▸ Devs  │ #announce    │ hey, did you see the PR?     │
 │ ▸ Zoo   │ #random      │                              │
+│         │              │ Alice                        │
+│         │              │ hey, did you see the PR?     │
 │         │              │ You  14:03                   │
 │         │              │ on it                        │
 │         │              ├──────────────────────────────┤
@@ -92,15 +94,17 @@ it dies mid-session, a banner appears across the top.
 | `Esc` | anywhere | walk outward: composer → channels → servers |
 | `←` | empty composer | back to the channel list |
 | `↑` | empty composer | pick a message to answer or rewrite |
-| `↑`/`↓` | picking a message | move through the conversation |
+| `↑`/`↓` | picking a message | move through the conversation, quotes included |
 | `→` | picking a message | reply to it, back to the composer |
 | `←` | picking one of yours | edit it: the text lands in the composer |
+| `Enter` | picking a quote | jump to the message it answers |
+| `→`/`←` | picking a quote | reply to / edit the message it answers |
 | `Esc` | picking a message | back to the composer, nothing armed |
 | `Esc` | composer, reply armed | cancel the reply |
 | `Esc` | composer, editing | cancel the edit and clear the composer |
 | `Enter` | composer, editing | replace that message instead of sending |
 | `PgUp`/`PgDn` | in a conversation | scroll (focus stays in the composer) |
-| `Home`/`End` | empty composer | top (loads older) / bottom |
+| `Home`/`End` | empty composer | top (loads older) / bottom (back to now) |
 | `Ctrl+K` | anywhere | palette: jump to any DM, group or channel |
 | `Ctrl+R` | anywhere | refresh the sidebar and the open conversation |
 | `Ctrl+Q` | anywhere | quit |
@@ -118,10 +122,18 @@ browse every server without opening anything — no network, no read receipts.
   one you are answering keeps a border until you send or press `Esc`
 - Editing your own messages: `←` on one of yours loads its text into the
   composer, marks it in a second colour, and the next `Enter` rewrites it
+- Quoted replies: a message that answers another shows who it answers and
+  what they said, dimmed and tight above itself, so a conversation reads
+  without scrolling back
+- Jump to the original: `↑` onto a quote, `Enter`, and the message it answers
+  is centred in the pane and flashes once — loading a window of history around
+  it first if it had scrolled out of reach
 - Live messages, edits and deletions
 - Unread markers and mention badges on both sidebar levels
 - Typing indicators
-- Scroll-up history backfill
+- History backfill in both directions: up for older, down for newer after a
+  jump has left you in the middle of the past. One page per scroll gesture,
+  never a prefetch loop
 - Read-only channels: the composer disables itself instead of failing on send
 - Connection banner: a lingering reconnect or a dead gateway is visible in the
   UI, never just in the log file
@@ -138,6 +150,8 @@ browse every server without opening anything — no network, no read receipts.
   Textual's renderer
 - No threads, no forum channels, no voice
 - No reactions, no message deletion
+- A quote of a message Discord neither inlined nor kept in cache reads
+  "message unavailable" until a page of history brings the original back
 - Edits to messages that fell out of the client cache are missed
 
 ## License

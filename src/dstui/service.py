@@ -14,7 +14,9 @@ like a human at a keyboard. Concretely:
   - sidebar data (DMs, guilds, channels, unread state) is read from the
     gateway cache only — zero REST calls;
   - history is fetched once per channel open (50 messages) and only paginated
-    on an explicit scroll to the top;
+    on an explicit scroll to either end — one page per gesture, never a
+    prefetch loop;
+  - a quote is resolved from the payload or the client cache, never fetched;
   - read ACKs go out only for the channel the user is actually looking at.
 """
 
@@ -49,6 +51,10 @@ READY_TIMEOUT = 60
 RPC_TIMEOUT = 20
 
 HISTORY_PAGE = 50
+# Discord caps an `around` window at 101 and hands back limit+1 for an even
+# limit, so an odd one keeps the answer the size we asked for. 51 leaves ~25
+# messages of context on each side of the message being jumped to.
+AROUND_PAGE = 51
 
 # `<:Blush:1183405178980925521>` / `<a:party:123>` — Discord's wire form for a
 # custom emote. Deliberately narrow: mentions (`<@123>`, `<#123>`) look similar
@@ -285,18 +291,60 @@ class DiscordService:
     # -- Messages --------------------------------------------------------------
 
     async def fetch_history(
-        self, channel_id: int, limit: int = HISTORY_PAGE, before_id: int = 0
+        self,
+        channel_id: int,
+        limit: int = HISTORY_PAGE,
+        before_id: int = 0,
+        after_id: int = 0,
     ) -> list[MessageItem]:
-        """Newest `limit` messages, or — with before_id — the `limit` messages
-        older than that id (for scroll-up backfill)."""
+        """One page of history, oldest-first, from one HTTP request.
+
+        With neither anchor: the newest `limit` messages (opening a channel).
+        With `before_id`: the page just older than it (scrolling up).
+        With `after_id`: the page just newer than it (scrolling down after a
+        jump landed the reader in the middle of the past).
+
+        The library only reverses its own output when `after` is set, so the
+        `before`/newest cases are reversed here instead. Passing
+        `oldest_first=True` would look like the tidier way to say that and is
+        a trap: with `before` it switches the library to the *after* strategy
+        starting from the oldest object in the channel, i.e. paging forward
+        from the day the channel was created.
+        """
         channel = self._get_channel(channel_id)
         if channel is None:
             return []
         before = discord.Object(id=before_id) if before_id else None
+        after = discord.Object(id=after_id) if after_id else None
         messages = [
-            self._to_item(m) async for m in channel.history(limit=limit, before=before)
+            self._to_item(m)
+            async for m in channel.history(limit=limit, before=before, after=after)
         ]
-        messages.reverse()  # history yields newest first
+        if after is None:
+            messages.reverse()  # without `after`, history yields newest first
+        return messages
+
+    async def fetch_around(
+        self, channel_id: int, message_id: int, limit: int = AROUND_PAGE
+    ) -> list[MessageItem]:
+        """A window of history centred on one message, oldest-first.
+
+        Exactly one request, by construction rather than by promise: the
+        library's around-strategy returns no next cursor, so the pagination
+        loop cannot come back for more. This is the only history call dstui
+        makes that the reader did not scroll for — it costs a jump to a quoted
+        message, which is an explicit keystroke, and nothing else triggers it.
+        """
+        channel = self._get_channel(channel_id)
+        if channel is None:
+            return []
+        messages = [
+            self._to_item(m)
+            async for m in channel.history(
+                limit=limit, around=discord.Object(id=message_id)
+            )
+        ]
+        messages.reverse()  # `around` yields newest first, like `before`
         return messages
 
     async def send(
@@ -385,6 +433,7 @@ class DiscordService:
                 text = message.system_content or ""
         except Exception:
             pass
+        reply_to_id, reply_sender, reply_text = self._answered_by(message)
         return MessageItem(
             id=message.id,
             channel_id=message.channel.id,
@@ -394,6 +443,51 @@ class DiscordService:
             out=me is not None and message.author.id == me.id,
             edited=message.edited_at is not None,
             attachments=len(message.attachments) + len(message.stickers),
+            reply_to_id=reply_to_id,
+            reply_to_sender=reply_sender,
+            reply_to_text=reply_text,
+        )
+
+    def _answered_by(self, message: discord.Message) -> tuple[int, str, str]:
+        """What a reply answers: (id, author, text) — free, or not at all.
+
+        Two sources, both local. Discord inlines the answered message in the
+        payload of the reply itself (`referenced_message` on the wire), which
+        the library hands over as `reference.resolved`; note that this release
+        of discord.py-self has no `Message.referenced_message` property at all,
+        unlike upstream discord.py, so `reference.resolved` is the only way to
+        reach it. Failing that, `cached_message` reads the client's own message
+        cache and touches nothing.
+
+        There is deliberately no third source. This runs in the live event
+        path, so a fetch here would be one REST call per arriving reply — the
+        exact shape of traffic no human at a keyboard produces. When both
+        sources come up empty the id is still returned: the UI can say the
+        message is unavailable, and can still jump to it on request.
+        """
+        reference = message.reference
+        if reference is None or not reference.message_id:
+            return 0, "", ""
+        if reference.type is not discord.MessageReferenceType.reply:
+            # The same field carries forwards, which quote a snapshot rather
+            # than answer anything — a different feature, not this one.
+            return 0, "", ""
+        original = reference.resolved
+        if isinstance(original, discord.DeletedReferencedMessage):
+            # Discord itself says the original is gone. The cache may still be
+            # holding a copy, but drawing it would claim something exists.
+            return reference.message_id, "", ""
+        if original is None:
+            original = reference.cached_message  # client cache, no I/O
+        if original is None:
+            return reference.message_id, "", ""
+        text = original.content or ""
+        if not text and original.attachments:
+            text = "[attachment]"
+        return (
+            reference.message_id,
+            _display_name(original.author) or "Unknown",
+            plain_emotes(text),
         )
 
     def _wire_events(self, client: discord.Client) -> None:

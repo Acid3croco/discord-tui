@@ -105,9 +105,10 @@
     scrollbar-size-vertical: 1;
 }
 
-/* A message is a header widget plus a body widget: Textual's double-click
-   selects a whole widget, so keeping them apart lets you copy the text
-   without the sender name riding along. */
+/* A message is a header widget plus a body widget — and, when it answers
+   something, a quote widget above them: Textual's double-click selects a whole
+   widget, so keeping them apart lets you copy the text without the sender name
+   or the quote riding along. */
 .msg {
     margin-top: 1;
     width: 100%;
@@ -118,9 +119,43 @@
     border-left: blank;
 }
 
-/* Where ↑/↓ are pointing while you pick a message to answer. */
-.msg.selected {
+/* The quote and the message proper. The one-line gap between messages is on
+   the block that holds both, so a quote sits flush against the reply it
+   belongs to and reads as one unit with it. */
+.msg-quote, .msg-main {
+    width: 100%;
+    height: auto;
+}
+
+/* Two lines of context at most — one for the author, up to two for what they
+   said. Capped in rows as well as in characters, because how many rows a
+   quote wraps to is a question of pane width, and a long original must never
+   push the reply that answers it off the screen. */
+.msg-quote {
+    max-height: 3;
+    overflow: hidden;
+}
+
+/* Where ↑/↓ are pointing while you pick a message. The mark goes on one row,
+   never on the block: a reply's quote and the reply itself are separate stops,
+   and lighting the whole block would make them look like one. */
+.msg-quote.selected, .msg-main.selected {
     background: $primary 20%;
+}
+
+/* Where a jump landed. The colour arrives with no transition in scope and
+   leaves with one, which is what makes it a flash rather than a pulse —
+   Textual reads `transition` from the styles in force after the change, so
+   the two halves have to be two rules. Keeping it off `.msg` is what stops
+   the selection cursor from smearing as ↑/↓ walk it. */
+/* Warm and light on purpose: $secondary blended down to near-black against
+   this pane, so the flash was technically animating and visually absent. */
+.msg.flash-in {
+    background: #ffc43c 55%;
+}
+
+.msg.flash-out {
+    transition: background 1000ms;
 }
 
 /* The message the next Enter replies to. Focus goes back to the composer the
