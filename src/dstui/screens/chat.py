@@ -775,11 +775,12 @@ class ChatScreen(Screen):
         if not item.is_reply:
             return None
         sender, text = item.reply_to_sender, item.reply_to_text
+        out = item.reply_to_out
         if not sender:
             original = self._msg_items.get(item.reply_to_id)
             if original is not None:
-                sender, text = original.sender, original.text
-        return _render_quote(sender, text)
+                sender, text, out = original.sender, original.text, original.out
+        return _render_quote(sender, text, out)
 
     def _resolve_quotes(self) -> None:
         """Fill in quotes that had nothing to show when they were drawn.
@@ -794,7 +795,9 @@ class ChatScreen(Screen):
             original = self._msg_items.get(item.reply_to_id)
             block = self._msg_widgets.get(message_id)
             if original is not None and block is not None:
-                block.update_quote(_render_quote(original.sender, original.text))
+                block.update_quote(
+                    _render_quote(original.sender, original.text, original.out)
+                )
 
     def _set_pill(self, visible: bool) -> None:
         self.query_one("#new-msg-pill", Static).set_class(not visible, "hidden")
@@ -1414,18 +1417,26 @@ def _render_body(item) -> Text:
     return text
 
 
-def _render_quote(sender: str, body: str) -> Text:
-    """The message a reply answers, drawn dim and italic above it.
+def _render_quote(sender: str, body: str, out: bool = False) -> Text:
+    """The message a reply answers, drawn above it.
 
     Who wrote it, then what they wrote — flattened onto one line and cut short,
     because a quote is there to identify a message, not to reproduce it. The
     height cap in `.msg-quote` finishes the job at any pane width.
+
+    The author keeps the colour it has everywhere else, so you can tell at a
+    glance whose message is being answered; only the weight drops to italic,
+    which is what holds the quote behind the reply it belongs to.
     """
     if not sender:
         # Not in the payload, not in the client cache, not on screen. Saying so
         # beats drawing a reply that appears to answer nothing at all.
         return Text(QUOTE_UNAVAILABLE, style="dim italic")
-    text = Text(sender, style="dim italic")
+    # The author's colour is a span, not the Text's own style: a base style
+    # combines with every span under it, which quietly tinted the quoted text
+    # to match the author instead of leaving it neutral.
+    text = Text()
+    text.append(sender, style="green italic" if out else "cyan italic")
     preview = body.replace("\n", " ").strip()
     if preview:
         quoted = Text(preview, style="dim italic")

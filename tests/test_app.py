@@ -1252,9 +1252,20 @@ def test_a_quote_names_the_author_and_cuts_the_text_short():
     assert author == "Alice"
     assert len(body) <= chat_module.QUOTE_PREVIEW_LEN
     assert body.endswith("…"), "a quote identifies a message, it doesn't repeat it"
-    assert quote.style == "dim italic"
     # Flattened onto one line: the quote is a label, not a transcript.
     assert chat_module._render_quote("Alice", "a\nb").plain == "Alice\na b"
+
+
+def test_a_quoted_author_keeps_the_colour_it_has_everywhere_else():
+    """Only the weight drops. Stripping the colour too made every quote look
+    like it came from the same anonymous person."""
+    theirs = chat_module._render_quote("Alice", "hello")
+    assert [span.style for span in theirs.spans] == ["cyan italic", "dim italic"]
+    mine = chat_module._render_quote("You", "hello", out=True)
+    assert mine.spans[0].style == "green italic"
+    # The colour must be a span, never the Text's own style: a base style
+    # combines with every span under it and tinted the quoted text too.
+    assert not theirs.style, "the quoted text would inherit the author's colour"
 
 
 def test_an_unresolvable_original_renders_a_placeholder_not_nothing():
@@ -1608,11 +1619,11 @@ def test_a_quote_is_read_from_the_payload_or_the_cache_and_never_fetched():
 
     # Discord inlines the answered message in the reply's own payload.
     reply = _FakeMessage("answering", reference=_reference(42, resolved=inlined))
-    assert service._answered_by(reply) == (42, "Alice", "hello there")
+    assert service._answered_by(reply) == (42, "Alice", "hello there", False)
 
     # Not inlined: the client's own message cache, which is not the network.
     reply = _FakeMessage("answering", reference=_reference(42, cached=inlined))
-    assert service._answered_by(reply) == (42, "Alice", "hello there")
+    assert service._answered_by(reply) == (42, "Alice", "hello there", False)
 
     # Neither. The id still comes back, so the UI can name what is missing and
     # can still be asked to go and find it.
@@ -1620,22 +1631,33 @@ def test_a_quote_is_read_from_the_payload_or_the_cache_and_never_fetched():
         42,
         "",
         "",
+        False,
     )
 
     # Discord says the original was deleted; the cache may still hold a copy,
     # but drawing it would claim something exists.
     deleted = _reference(42, cached=inlined)
     deleted.resolved = discord.DeletedReferencedMessage(deleted)
-    assert service._answered_by(_FakeMessage("a", reference=deleted)) == (42, "", "")
+    assert service._answered_by(_FakeMessage("a", reference=deleted)) == (
+        42,
+        "",
+        "",
+        False,
+    )
 
     # A forward reuses the same field to carry a snapshot, not an answer.
     forward = _reference(
         42, resolved=inlined, kind=discord.MessageReferenceType.forward
     )
-    assert service._answered_by(_FakeMessage("a", reference=forward)) == (0, "", "")
+    assert service._answered_by(_FakeMessage("a", reference=forward)) == (
+        0,
+        "",
+        "",
+        False,
+    )
 
     # And an ordinary message answers nothing.
-    assert service._answered_by(_FakeMessage("a")) == (0, "", "")
+    assert service._answered_by(_FakeMessage("a")) == (0, "", "", False)
 
 
 async def test_a_reply_carries_its_quote_onto_the_plain_model():
