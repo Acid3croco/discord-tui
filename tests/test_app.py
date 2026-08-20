@@ -322,7 +322,7 @@ async def test_read_only_channel_disables_the_composer():
         await pilot.press("j")  # #announcements (can_send=False)
         await pilot.press("enter")
         await pilot.pause()
-        assert app.screen.query_one("#composer", Input).disabled is True
+        assert app.screen.query_one("#composer").disabled is True
 
 
 # -- Cursor visibility ---------------------------------------------------------
@@ -425,7 +425,7 @@ async def test_left_in_empty_composer_goes_back_to_channels():
     app = _chat_host()
     async with app.run_test() as pilot:
         await _open_first_dm(pilot)
-        assert app.screen.query_one("#composer", Input).has_focus
+        assert app.screen.query_one("#composer").has_focus
         await pilot.press("left")
         await pilot.pause()
         assert app.screen.query_one("#channels", ChannelList).has_focus
@@ -439,7 +439,7 @@ async def test_left_with_text_stays_in_the_composer():
             await pilot.press(ch)
         await pilot.press("left")
         await pilot.pause()
-        assert app.screen.query_one("#composer", Input).has_focus
+        assert app.screen.query_one("#composer").has_focus
 
 
 async def test_escape_walks_outward_composer_channels_spaces():
@@ -643,11 +643,11 @@ async def test_word_delete_keys_delete_the_word_behind_the_cursor():
         async with app.run_test() as pilot:
             await _open_first_dm(pilot)
             composer = app.screen.query_one("#composer", Composer)
-            composer.value = "alpha beta gamma"
-            composer.cursor_position = len(composer.value)
+            composer.text = "alpha beta gamma"
+            composer.move_cursor(composer.document.end)
             await pilot.press(key)
             await pilot.pause()
-            assert composer.value == "alpha beta ", f"{key} deleted the wrong side"
+            assert composer.text == "alpha beta ", f"{key} deleted the wrong side"
 
 
 async def test_a_half_typed_message_survives_a_trip_to_the_sidebar():
@@ -659,7 +659,7 @@ async def test_a_half_typed_message_survives_a_trip_to_the_sidebar():
         for ch in "salut":
             await pilot.press(ch)
         composer = app.screen.query_one("#composer", Composer)
-        assert composer.value == "salut"
+        assert composer.text == "salut"
         await pilot.press("escape")  # to the channel list
         await pilot.pause()
         assert app.screen.query_one("#channels", ChannelList).has_focus
@@ -668,7 +668,7 @@ async def test_a_half_typed_message_survives_a_trip_to_the_sidebar():
         assert composer.has_focus
         await pilot.press("!")
         await pilot.pause()
-        assert composer.value == "salut!", "focus wiped the half-typed message"
+        assert composer.text == "salut!", "focus wiped the half-typed message"
 
 
 # -- Replying to a message -----------------------------------------------------
@@ -713,7 +713,7 @@ async def test_up_in_an_empty_composer_selects_the_newest_message():
 
 async def test_up_with_text_in_the_composer_still_belongs_to_the_input():
     """Selection mode is what an empty composer does with Up. With text in it,
-    Up is the Input's business and must stay that way."""
+    Up is the composer's business and must stay that way."""
     app = _chat_host()
     async with app.run_test() as pilot:
         await _open_dm_with_three_messages(app, pilot)
@@ -880,9 +880,9 @@ async def test_left_on_your_own_message_loads_it_into_the_composer():
         composer = screen.query_one("#composer", Composer)
         assert composer.has_focus
         assert composer.editing == 303
-        assert composer.value == "my typo"
+        assert composer.text == "my typo"
         # At the end: rewriting usually means fixing the tail, not the head.
-        assert composer.cursor_position == len("my typo")
+        assert composer.cursor_location == composer.document.end
         assert screen._msg_widgets[303].has_class("editing")
         # The selection cursor is gone; only the edit mark is left.
         assert screen._selected_id is None
@@ -904,7 +904,7 @@ async def test_left_on_someone_elses_message_does_nothing_at_all():
         await pilot.pause()
         composer = screen.query_one("#composer", Composer)
         assert composer.editing is None
-        assert composer.value == ""
+        assert composer.text == ""
         assert screen._selected_id == 100, "the selection moved"
         assert screen.query_one("#messages", MessagePane).has_focus
         assert not any(w.has_class("editing") for w in screen._msg_widgets.values())
@@ -927,7 +927,7 @@ async def test_enter_while_editing_rewrites_that_message_and_leaves_edit_mode():
         assert app.service.sent == [], "an edit must not send a new message"
         composer = screen.query_one("#composer", Composer)
         assert composer.editing is None
-        assert composer.value == ""
+        assert composer.text == ""
         assert not screen._msg_widgets[303].has_class("editing")
         # The rewrite lands without waiting for the gateway to echo it back.
         assert screen._msg_items[303].text == "my typo!!"
@@ -945,12 +945,12 @@ async def test_escape_while_editing_clears_the_composer_and_stays_in_it():
         await pilot.press("left")
         await pilot.pause()
         composer = screen.query_one("#composer", Composer)
-        assert composer.value == "my typo"
+        assert composer.text == "my typo"
         await pilot.press("escape")
         await pilot.pause()
         assert composer.has_focus, "cancelling an edit must not also leave"
         assert composer.editing is None
-        assert composer.value == ""
+        assert composer.text == ""
         assert not screen._msg_widgets[303].has_class("editing")
         # The second Escape behaves as it always has.
         await pilot.press("escape")
@@ -974,7 +974,7 @@ async def test_arming_an_edit_disarms_the_reply_and_the_other_way_round():
         assert composer.editing == 303
         assert composer.reply_to is None
         assert not screen._msg_widgets[303].has_class("replying")
-        composer.value = ""  # Up only reaches the conversation from an empty one
+        composer.text = ""  # Up only reaches the conversation from an empty one
         await pilot.press("up")
         await pilot.press("right")  # …and back to answering
         await pilot.pause()
@@ -993,7 +993,7 @@ async def test_left_in_an_empty_composer_still_reaches_the_channel_list_while_ed
         await pilot.press("left")  # into edit mode
         await pilot.pause()
         composer = app.screen.query_one("#composer", Composer)
-        composer.value = ""
+        composer.text = ""
         await pilot.press("left")
         await pilot.pause()
         assert app.screen.query_one("#channels", ChannelList).has_focus
@@ -1020,10 +1020,10 @@ async def test_a_failed_edit_hands_the_rewrite_back_still_armed():
         screen = app.screen
         composer = screen.query_one("#composer", Composer)
         screen._restore_composer(12, "nope", editing=303)  # the other DM
-        assert composer.value == ""
+        assert composer.text == ""
         assert composer.editing is None
         screen._restore_composer(11, "nope", editing=303)  # the open one
-        assert composer.value == "nope"
+        assert composer.text == "nope"
         assert composer.editing == 303
 
 
@@ -1132,9 +1132,9 @@ async def test_a_failed_send_is_not_restored_into_another_conversation():
         composer = screen.query_one("#composer", Composer)
         composer.reply_to = 301
         screen._restore_composer(12, "yo", 301)  # a send from the other DM
-        assert composer.value == ""
+        assert composer.text == ""
         screen._restore_composer(11, "yo", 301)  # the open one
-        assert composer.value == "yo"
+        assert composer.text == "yo"
         assert composer.reply_to == 301
 
 
@@ -1400,7 +1400,7 @@ async def test_left_on_a_quote_of_your_own_message_rewrites_that_message():
         await pilot.pause()
         composer = screen.query_one("#composer", Composer)
         assert composer.editing == 100
-        assert composer.value == "my typo"
+        assert composer.text == "my typo"
 
 
 async def test_a_quote_of_a_message_that_is_not_loaded_arms_nothing_with_left():
@@ -1417,7 +1417,7 @@ async def test_a_quote_of_a_message_that_is_not_loaded_arms_nothing_with_left():
         await pilot.pause()
         composer = screen.query_one("#composer", Composer)
         assert composer.editing is None
-        assert composer.value == ""
+        assert composer.text == ""
         assert screen._selected_row == Row(101, quote=True), "the selection moved"
 
 
@@ -1916,3 +1916,66 @@ async def test_ctrl_k_jumps_across_levels_to_a_guild_channel():
         assert isinstance(screen, ChatScreen)
         assert screen.current_space_id == 2000  # level 1 followed
         assert screen.current_channel.id == 31  # level 2 opened
+
+
+async def test_ctrl_j_breaks_the_line_and_enter_sends_it_all():
+    from dstui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        await pilot.press("a", "ctrl+j", "b")
+        await pilot.pause()
+        assert composer.text == "a\nb"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert composer.text == "", "Enter did not send"
+        assert app.service.sent[-1][1] == "a\nb"
+
+
+async def test_composer_grows_with_its_lines_up_to_seven():
+    from dstui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        assert composer.scrollable_content_region.height == 1
+        for _ in range(3):
+            await pilot.press("x", "ctrl+j")
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 4
+        for _ in range(10):
+            await pilot.press("x", "ctrl+j")
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 7
+        # A single long line that wraps counts as the rows it occupies.
+        composer.clear()
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 1
+        composer.set_text("y" * (composer.wrap_width * 2 + 1))
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 3
+
+
+async def test_cursor_rests_on_the_fourth_row_while_scrolling_a_long_draft():
+    from dstui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_dm(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        composer.set_text("\n".join(str(i) for i in range(20)))
+        await pilot.pause()
+        # At the bottom: the last rows stay put, the cursor is on the last one.
+        assert composer.scroll_offset.y == 13
+        composer.move_cursor((10, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 7, "cursor should sit 3 rows below the top"
+        composer.move_cursor((9, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 6
+        composer.move_cursor((1, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 0, "near the top the draft stops scrolling"

@@ -201,6 +201,9 @@
 
 #composer {
     dock: bottom;
+    /* Composer sets `height` to its row count; keep border and padding out
+       of that number. */
+    box-sizing: content-box;
 }
 
 /* -- Ctrl+K palette ------------------------------------------------------ */

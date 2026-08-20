@@ -27,10 +27,11 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.geometry import Offset
 from textual.message import Message
 from textual.screen import Screen
 from textual.widget import Widget
-from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
+from textual.widgets import Footer, Header, Label, ListItem, ListView, Static, TextArea
 
 from ..models import DM, DOWN, GROUP, LOST, UP, ChannelItem, GuildItem
 
@@ -270,33 +271,42 @@ class MessagePane(VerticalScroll):
             self.post_message(self.NearBottom())
 
 
-class Composer(Input):
-    """The message input. When empty, navigation keys act on the conversation
-    instead of the (nonexistent) text: Left returns to the channel list, Up
-    starts picking a message to answer or rewrite, Home/End jump to the
-    top/bottom of the conversation."""
+class Composer(TextArea):
+    """The message input. Enter sends, Ctrl+J breaks the line. The box grows
+    with its text up to MAX_LINES rows and then scrolls, keeping the cursor
+    CURSOR_ROW rows from the top so a few lines of context show on each side.
+
+    When empty, navigation keys act on the conversation instead of the
+    (nonexistent) text: Left returns to the channel list, Up starts picking a
+    message to answer or rewrite, Home/End jump to the top/bottom of the
+    conversation."""
+
+    MAX_LINES = 7
+    # Visual row the cursor rests on while scrolling through a long draft:
+    # three lines above it, three below.
+    CURSOR_ROW = 3
 
     BINDINGS = [
-        # Textual binds both of these to delete_right_word — forward deletion,
-        # the opposite of what readline, browsers and macOS all do with them.
-        # Most terminals never deliver these distinctly (Ctrl+Backspace arrives
-        # as a plain backspace, Option+Backspace as ctrl+w), but the ones that
-        # do would otherwise eat the word AHEAD of the cursor.
-        Binding("ctrl+backspace", "delete_left_word", "Delete word", show=False),
-        Binding("alt+backspace", "delete_left_word", "Delete word", show=False),
+        # TextArea binds these to move the cursor a page; the draft is never
+        # more than a few lines, so they keep scrolling the conversation.
+        Binding("pageup", "screen.scroll_messages(-1)", "Scroll msgs", show=False),
+        Binding("pagedown", "screen.scroll_messages(1)", "Scroll msgs", show=False),
     ]
 
     def __init__(self, **kwargs) -> None:
-        # Textual selects the whole value on focus. Stepping out to the sidebar
-        # and back would leave a half-typed message selected, and the next
-        # keystroke would silently replace all of it.
-        super().__init__(select_on_focus=False, **kwargs)
+        super().__init__(soft_wrap=True, tab_behavior="focus", **kwargs)
         # The message the next send answers, and the one the next send
         # rewrites instead of sending. They live here, not on the screen,
         # because _on_key has to decide synchronously whether Escape disarms
         # one of them or walks out to the sidebar. Never both at once.
         self.reply_to: int | None = None
         self.editing: int | None = None
+
+    class Submitted(Message):
+        def __init__(self, composer: Composer, value: str) -> None:
+            super().__init__()
+            self.composer = composer
+            self.value = value
 
     class FocusChannels(Message):
         pass
@@ -315,7 +325,29 @@ class Composer(Input):
             super().__init__()
             self.to_end = to_end
 
+    def clear(self) -> None:
+        self.text = ""
+
+    def set_text(self, text: str) -> None:
+        """Replace the draft and park the cursor after it."""
+        self.text = text
+        self.move_cursor(self.document.end)
+
     async def _on_key(self, event: events.Key) -> None:
+        # TextArea inserts a newline on Enter before any binding can run, so
+        # both keys are settled here: Enter sends, Ctrl+J (the terminal's
+        # literal newline) breaks the line.
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self, self.text))
+            return
+        if event.key == "ctrl+j":
+            event.stop()
+            event.prevent_default()
+            start, end = self.selection
+            self.replace("\n", start, end, maintain_selection_offset=False)
+            return
         if event.key == "escape" and (
             self.reply_to is not None or self.editing is not None
         ):
@@ -328,7 +360,7 @@ class Composer(Input):
                 self.CancelEdit() if self.editing is not None else self.CancelReply()
             )
             return
-        if not self.value and event.key in ("left", "up", "home", "end"):
+        if not self.text and event.key in ("left", "up", "home", "end"):
             event.stop()
             event.prevent_default()
             if event.key == "left":
@@ -340,15 +372,40 @@ class Composer(Input):
             return
         await super()._on_key(event)
 
+    # -- Growing with the draft ----------------------------------------------
+
+    def on_text_area_changed(self) -> None:
+        self._fit_height()
+
+    def on_resize(self) -> None:
+        # A narrower box re-wraps the same text onto more rows.
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        # wrapped_document counts visual rows, so a single long line that
+        # wraps grows the box just like a real line break does.
+        rows = max(1, self.wrapped_document.height)
+        self.styles.height = min(rows, self.MAX_LINES)
+
+    def scroll_cursor_visible(
+        self, center: bool = False, animate: bool = False
+    ) -> Offset:
+        """Keep the cursor CURSOR_ROW rows below the top edge. Near the ends
+        of the draft the scroll clamps, so the cursor simply sits wherever
+        the first or last row puts it."""
+        _, row = self.wrapped_document.location_to_offset(self.cursor_location)
+        self.scroll_to(y=row - self.CURSOR_ROW, animate=False, force=True)
+        return self.scroll_offset
+
 
 class ChatScreen(Screen):
     BINDINGS = [
         Binding("escape", "focus_sidebar", "Sidebar"),
-        # priority=True: the composer's Input binds ctrl+k natively
+        # priority=True: the composer's TextArea binds ctrl+k natively
         # (delete-to-end-of-line) and would otherwise swallow it.
         Binding("ctrl+k", "search", "Search", priority=True),
         Binding("ctrl+r", "refresh", "Refresh"),
-        # Input doesn't consume PgUp/PgDn, so these work while typing.
+        # The composer re-binds PgUp/PgDn to these, so they work while typing.
         Binding("pageup", "scroll_messages(-1)", "Scroll msgs", show=False),
         Binding("pagedown", "scroll_messages(1)", "Scroll msgs", show=False),
     ]
@@ -430,7 +487,10 @@ class ChatScreen(Screen):
                 yield Static("", id="activity")
                 yield Static("↓ new messages ↓", id="new-msg-pill", classes="hidden")
                 yield Composer(
-                    placeholder="Type a message — Enter to send, Esc for the sidebar",
+                    placeholder=(
+                        "Type a message — Enter to send, Ctrl+J for a new line, "
+                        "Esc for the sidebar"
+                    ),
                     id="composer",
                 )
         yield Footer()
@@ -1217,11 +1277,9 @@ class ChatScreen(Screen):
             return
         self._set_reply_target(None)
         self._set_edit_target(item.id)
-        composer = self.query_one("#composer", Composer)
-        composer.value = item.text
-        # At the end, not the start: rewriting a message usually means adding
-        # to it or fixing the tail of it.
-        composer.cursor_position = len(item.text)
+        # Cursor at the end, not the start: rewriting a message usually means
+        # adding to it or fixing the tail of it.
+        self.query_one("#composer", Composer).set_text(item.text)
         self._leave_selection()
 
     def on_message_pane_select_jump(self, event: MessagePane.SelectJump) -> None:
@@ -1272,19 +1330,19 @@ class ChatScreen(Screen):
         # The composer holds a copy of the message, not something the user
         # typed — dropping the edit has to drop that with it.
         self._set_edit_target(None)
-        self.query_one("#composer", Composer).value = ""
+        self.query_one("#composer", Composer).clear()
 
     # -- Composer --------------------------------------------------------------
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on_composer_submitted(self, event: Composer.Submitted) -> None:
         text = event.value.strip()
         if not text:
             return
         if self.current_channel is None:
             self.notify("Open a channel first (Esc, then Enter on a channel).")
             return
-        composer = self.query_one("#composer", Composer)
-        event.input.value = ""
+        composer = event.composer
+        composer.clear()
         if composer.editing is not None:
             message_id = composer.editing
             self._set_edit_target(None)
@@ -1352,10 +1410,9 @@ class ChatScreen(Screen):
         """
         open_id = self.current_channel.id if self.current_channel else None
         composer = self.query_one("#composer", Composer)
-        if channel_id != open_id or composer.value:
+        if channel_id != open_id or composer.text:
             return  # moved on, or typed since the failure — clobber neither
-        composer.value = text
-        composer.cursor_position = len(text)
+        composer.set_text(text)
         # Comes back aimed where it was.
         self._set_reply_target(reply_to)
         self._set_edit_target(editing)
