@@ -1979,3 +1979,23 @@ async def test_cursor_rests_on_the_fourth_row_while_scrolling_a_long_draft():
         composer.move_cursor((1, 0))
         await pilot.pause()
         assert composer.scroll_offset.y == 0, "near the top the draft stops scrolling"
+
+
+async def test_composer_refits_when_the_terminal_narrows():
+    from dstui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test(size=(100, 24)) as pilot:
+        await _open_first_dm(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        composer.set_text("z" * 120)
+        await pilot.pause()
+        before = composer.scrollable_content_region.height
+        await pilot.resize_terminal(55, 24)
+        await pilot.pause()
+        await pilot.pause()
+        assert composer.scrollable_content_region.height > before
+        assert (
+            composer.scrollable_content_region.height
+            == composer.wrapped_document.height
+        )

@@ -204,6 +204,10 @@
     /* Composer sets `height` to its row count; keep border and padding out
        of that number. */
     box-sizing: content-box;
+    /* No scrollbar: it would narrow the wrap width at the 7-row limit and
+       re-wrap the text into one more row than the box can show. The cursor
+       rule (3 rows of context each side) is the scroll indicator. */
+    overflow-y: hidden;
 }
 
 /* -- Ctrl+K palette ------------------------------------------------------ */

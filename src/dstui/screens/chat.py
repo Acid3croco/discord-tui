@@ -377,8 +377,10 @@ class Composer(TextArea):
     def on_text_area_changed(self) -> None:
         self._fit_height()
 
-    def on_resize(self) -> None:
-        # A narrower box re-wraps the same text onto more rows.
+    def _on_resize(self) -> None:
+        # After TextArea has re-wrapped: a narrower box puts the same text
+        # on more rows.
+        super()._on_resize()
         self._fit_height()
 
     def _fit_height(self) -> None:
@@ -393,7 +395,8 @@ class Composer(TextArea):
         """Keep the cursor CURSOR_ROW rows below the top edge. Near the ends
         of the draft the scroll clamps, so the cursor simply sits wherever
         the first or last row puts it."""
-        _, row = self.wrapped_document.location_to_offset(self.cursor_location)
+        self._recompute_cursor_offset()
+        _, row = self._cursor_offset
         self.scroll_to(y=row - self.CURSOR_ROW, animate=False, force=True)
         return self.scroll_offset
 
